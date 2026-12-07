@@ -239,6 +239,7 @@ def patch_board_config_json(root: Path) -> None:
                     "CONFIG_OLED_SSD1306_128X32=y",
                     "CONFIG_LANGUAGE_VI_VN=y",
                     "CONFIG_USE_AFE_WAKE_WORD=y",
+                    "CONFIG_SEND_WAKE_WORD_DATA=n",
                     "CONFIG_SR_WN_WN9_JARVIS_TTS=y",
                     "CONFIG_SR_WN_WN9_NIHAOXIAOZHI_TTS=n",
                     "CONFIG_SR_WN_WN9_HIESP=n",
