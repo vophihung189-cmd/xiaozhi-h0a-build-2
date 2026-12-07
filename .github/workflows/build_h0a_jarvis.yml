@@ -1,0 +1,40 @@
+name: Build Xiaozhi H0A (Jarvis + 10s Silent + VN Music)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build_firmware:
+    runs-on: ubuntu-latest
+    container:
+      image: espressif/idf:release-v5.5
+
+    steps:
+      - name: Checkout patch kit
+        uses: actions/checkout@v4
+
+      - name: Clone TienHuyIoT/xiaozhi-esp32_vietnam (develop_vn)
+        run: |
+          git config --global --add safe.directory '*'
+          git clone --branch develop_vn --depth 1 https://github.com/TienHuyIoT/xiaozhi-esp32_vietnam.git src
+
+      - name: Apply custom patches
+        run: python3 apply_patches.py src
+
+      - name: Build bread-compact-wifi firmware
+        shell: bash
+        run: |
+          source $IDF_PATH/export.sh
+          cd src
+          python scripts/release.py bread-compact-wifi --name bread-compact-wifi
+
+      - name: Verify build output
+        run: ls -lh src/build/merged-binary.bin
+
+      - name: Upload firmware artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: xiaozhi-h0a-jarvis-music
+          path: src/build/merged-binary.bin
+          if-no-files-found: error
+          retention-days: 30
