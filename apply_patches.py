@@ -99,6 +99,28 @@ def patch_application_cc(root: Path) -> None:
 def patch_compact_wifi_board(root: Path) -> None:
     path = root / "main" / "boards" / "bread-compact-wifi" / "compact_wifi_board.cc"
     text = path.read_text(encoding="utf-8")
+
+    old_touch = (
+        "        touch_button_.OnPressDown([this]() {\n"
+        "            Application::GetInstance().StartListening();\n"
+        "        });\n"
+        "        touch_button_.OnPressUp([this]() {\n"
+        "            Application::GetInstance().StopListening();\n"
+        "        });"
+    )
+    new_touch = (
+        "        auto handle_slide_switch = [this]() {\n"
+        "            auto& app = Application::GetInstance();\n"
+        "            auto state = app.GetDeviceState();\n"
+        "            if (state == kDeviceStateIdle || state == kDeviceStateListening || state == kDeviceStateSpeaking) {\n"
+        "                app.ToggleChatState();\n"
+        "            }\n"
+        "        };\n"
+        "        touch_button_.OnPressDown(handle_slide_switch);\n"
+        "        touch_button_.OnPressUp(handle_slide_switch);"
+    )
+    text = replace_exact(text, old_touch, new_touch, "compact_wifi_board.cc:SlideSwitch")
+
     old = (
         "    void InitializeTools() {\n"
         "        static LampController lamp(LAMP_GPIO);\n"
