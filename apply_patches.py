@@ -2,9 +2,10 @@
 """
 Apply custom patches to TienHuyIoT/xiaozhi-esp32_vietnam (develop_vn branch)
 for YD-ESP32-S3 (N16R8) + Google Home Mini H0A (bread-compact-wifi, no screen):
-1. Option B (Google Home style) + 10s silent fallback in Application.
+1. Keep listening for 10s after each answer; after 10s of silence, silently close
+   the audio channel and return to Idle without saying goodbye.
 2. Disable virtual self.lamp (LampController) in compact_wifi_board.cc.
-3. Configure bread-compact-wifi with Vietnamese + Jarvis wake word.
+3. Configure bread-compact-wifi with Vietnamese + Jarvis wake word + no wake greeting.
 """
 
 from __future__ import annotations
@@ -23,101 +24,11 @@ def replace_exact(content: str, old: str, new: str, label: str) -> str:
     return content.replace(old, new, 1)
 
 
-def patch_application_h(root: Path) -> None:
-    path = root / "main" / "application.h"
-    text = path.read_text(encoding="utf-8")
-    old = (
-        "    bool has_server_time_ = false;\n"
-        "    bool aborted_ = false;\n"
-        "    int clock_ticks_ = 0;"
-    )
-    new = (
-        "    bool has_server_time_ = false;\n"
-        "    bool aborted_ = false;\n"
-        "    bool has_user_speech_ = false;\n"
-        "    int clock_ticks_ = 0;"
-    )
-    text = replace_exact(text, old, new, "application.h:has_user_speech_")
-    path.write_text(text, encoding="utf-8")
-    print(f"[OK] Patched {path}")
-
-
 def patch_application_cc(root: Path) -> None:
     path = root / "main" / "application.cc"
     text = path.read_text(encoding="utf-8")
 
-    # 1. Option B: after TTS stops for a user command, silently close audio channel and go idle.
-    old_tts_stop = (
-        '            } else if (strcmp(state->valuestring, "stop") == 0) {\n'
-        "                Schedule([this]() {\n"
-        "                    if (device_state_ == kDeviceStateSpeaking) {\n"
-        "                        if (listening_mode_ == kListeningModeManualStop) {\n"
-        "                            SetDeviceState(kDeviceStateIdle);\n"
-        "                        } else {\n"
-        "                            SetDeviceState(kDeviceStateListening);\n"
-        "                        }\n"
-        "                    }\n"
-        "                });"
-    )
-    new_tts_stop = (
-        '            } else if (strcmp(state->valuestring, "stop") == 0) {\n'
-        "                Schedule([this]() {\n"
-        "                    if (device_state_ == kDeviceStateSpeaking) {\n"
-        "                        if (listening_mode_ == kListeningModeManualStop || has_user_speech_) {\n"
-        "                            has_user_speech_ = false;\n"
-        "                            if (protocol_ && protocol_->IsAudioChannelOpened()) {\n"
-        "                                protocol_->CloseAudioChannel();\n"
-        "                            }\n"
-        "                            SetDeviceState(kDeviceStateIdle);\n"
-        "                        } else {\n"
-        "                            SetDeviceState(kDeviceStateListening);\n"
-        "                        }\n"
-        "                    }\n"
-        "                });"
-    )
-    text = replace_exact(text, old_tts_stop, new_tts_stop, "application.cc:tts_stop")
-
-    # 2. Mark has_user_speech_ = true when STT returns non-wake-word user text.
-    old_stt = (
-        '        } else if (strcmp(type->valuestring, "stt") == 0) {\n'
-        '            auto text = cJSON_GetObjectItem(root, "text");\n'
-        "            if (cJSON_IsString(text)) {\n"
-        '                ESP_LOGI(TAG, ">> %s", text->valuestring);\n'
-        "                Schedule([this, display, message = std::string(text->valuestring)]() {\n"
-        '                    display->SetChatMessage("user", message.c_str());\n'
-        "                });\n"
-        "            }"
-    )
-    new_stt = (
-        '        } else if (strcmp(type->valuestring, "stt") == 0) {\n'
-        '            auto text = cJSON_GetObjectItem(root, "text");\n'
-        "            if (cJSON_IsString(text)) {\n"
-        '                ESP_LOGI(TAG, ">> %s", text->valuestring);\n'
-        "                std::string stt_lower;\n"
-        "                for (const char* p = text->valuestring; *p != '\\0'; ++p) {\n"
-        "                    char c = *p;\n"
-        "                    if (c >= 'A' && c <= 'Z') {\n"
-        "                        c = static_cast<char>(c - 'A' + 'a');\n"
-        "                    }\n"
-        "                    stt_lower.push_back(c);\n"
-        "                }\n"
-        "                while (!stt_lower.empty() && (stt_lower.front() == ' ' || stt_lower.front() == '\\t' || stt_lower.front() == '\\r' || stt_lower.front() == '\\n')) {\n"
-        "                    stt_lower.erase(stt_lower.begin());\n"
-        "                }\n"
-        "                while (!stt_lower.empty() && (stt_lower.back() == ' ' || stt_lower.back() == '\\t' || stt_lower.back() == '\\r' || stt_lower.back() == '\\n' || stt_lower.back() == '.' || stt_lower.back() == ',' || stt_lower.back() == '!' || stt_lower.back() == '?')) {\n"
-        "                    stt_lower.pop_back();\n"
-        "                }\n"
-        '                if (!stt_lower.empty() && stt_lower != "jarvis" && stt_lower != "hi jarvis") {\n'
-        "                    has_user_speech_ = true;\n"
-        "                }\n"
-        "                Schedule([this, display, message = std::string(text->valuestring)]() {\n"
-        '                    display->SetChatMessage("user", message.c_str());\n'
-        "                });\n"
-        "            }"
-    )
-    text = replace_exact(text, old_stt, new_stt, "application.cc:stt")
-
-    # 3. Reset 10s silence timer whenever voice activity is detected while listening.
+    # 1. Reset 10s silence timer whenever voice activity is detected while listening.
     old_vad = (
         "        if (bits & MAIN_EVENT_VAD_CHANGE) {\n"
         "            if (device_state_ == kDeviceStateListening) {\n"
@@ -139,7 +50,8 @@ def patch_application_cc(root: Path) -> None:
     )
     text = replace_exact(text, old_vad, new_vad, "application.cc:vad_change")
 
-    # 4. 10s silent fallback if user wakes Jarvis and says nothing.
+    # 2. 10s silent fallback: if no voice is detected for 10s while listening,
+    #    silently close the audio channel and return to Idle without goodbye.
     old_tick = (
         "        if (bits & MAIN_EVENT_CLOCK_TICK) {\n"
         "            clock_ticks_++;\n"
@@ -163,7 +75,6 @@ def patch_application_cc(root: Path) -> None:
         "\n"
         "            if (device_state_ == kDeviceStateListening && !audio_service_.IsVoiceDetected() && clock_ticks_ >= 10) {\n"
         '                ESP_LOGI(TAG, "Listening timeout after 10s silence, returning silently to idle");\n'
-        "                has_user_speech_ = false;\n"
         "                if (protocol_ && protocol_->IsAudioChannelOpened()) {\n"
         "                    protocol_->CloseAudioChannel();\n"
         "                }\n"
@@ -180,30 +91,6 @@ def patch_application_cc(root: Path) -> None:
         "        }"
     )
     text = replace_exact(text, old_tick, new_tick, "application.cc:clock_tick")
-
-    # 5. Reset has_user_speech_ on Idle / Connecting transitions.
-    old_set_state = (
-        "void Application::SetDeviceState(DeviceState state) {\n"
-        "    if (device_state_ == state) {\n"
-        '        ESP_LOGI(TAG, "Device state already in %s, no need to change", STATE_STRINGS[state]);\n'
-        "        return;\n"
-        "    }\n"
-        "    \n"
-        "    clock_ticks_ = 0;"
-    )
-    new_set_state = (
-        "void Application::SetDeviceState(DeviceState state) {\n"
-        "    if (device_state_ == state) {\n"
-        '        ESP_LOGI(TAG, "Device state already in %s, no need to change", STATE_STRINGS[state]);\n'
-        "        return;\n"
-        "    }\n"
-        "    \n"
-        "    clock_ticks_ = 0;\n"
-        "    if (state == kDeviceStateIdle || state == kDeviceStateConnecting) {\n"
-        "        has_user_speech_ = false;\n"
-        "    }"
-    )
-    text = replace_exact(text, old_set_state, new_set_state, "application.cc:set_device_state")
 
     path.write_text(text, encoding="utf-8")
     print(f"[OK] Patched {path}")
@@ -261,7 +148,6 @@ def main() -> int:
         print(f"Error: directory not found: {root}", file=sys.stderr)
         return 1
 
-    patch_application_h(root)
     patch_application_cc(root)
     patch_compact_wifi_board(root)
     patch_board_config_json(root)
