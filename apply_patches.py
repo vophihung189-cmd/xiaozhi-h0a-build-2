@@ -1537,6 +1537,21 @@ def install_cuktech_ble(root: Path, cuktech_root: Path) -> None:
     hdr_text = replace_exact(hdr_text, "#pragma once\n", defines, "cuktech_ble.h:defines")
     hdr_path.write_text(hdr_text, encoding="utf-8")
 
+    # Ensure USE_ESP32 and USE_* macros are active before #ifdef USE_ESP32 in cuktech_ble.cpp
+    cpp_path = dst_dir / "cuktech_ble.cpp"
+    cpp_text = cpp_path.read_text(encoding="utf-8")
+    cpp_defines = (
+        "#define USE_ESP32\n"
+        "#define USE_SENSOR\n"
+        "#define USE_BINARY_SENSOR\n"
+        "#define USE_SWITCH\n"
+        "#define USE_NUMBER\n"
+        "#define USE_SELECT\n"
+        "#define USE_TEXT_SENSOR\n"
+    )
+    cpp_text = replace_exact(cpp_text, "#ifdef USE_ESP32\n", cpp_defines + "#ifdef USE_ESP32\n", "cuktech_ble.cpp:defines")
+    cpp_path.write_text(cpp_text, encoding="utf-8")
+
     # Minimal ESPHome C++ shims
     shims: dict[str, str] = {
         "esphome/core/log.h": (
