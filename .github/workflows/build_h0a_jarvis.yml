@@ -1,4 +1,4 @@
-name: Build Xiaozhi H0A (Jarvis + ST7735 1.8" CO2 Cute + VN Music)
+name: Build Xiaozhi H0A (Jarvis + ST7735 1.8" CO2 + CUKTECH BLE)
 
 on:
   workflow_dispatch:
@@ -18,8 +18,12 @@ jobs:
           git config --global --add safe.directory '*'
           git clone --branch develop_vn --depth 1 https://github.com/TienHuyIoT/xiaozhi-esp32_vietnam.git src
 
+      - name: Clone tsunglung/esphome-cuktech-ble
+        run: |
+          git clone --depth 1 https://github.com/tsunglung/esphome-cuktech-ble.git cuktech_src
+
       - name: Apply custom patches
-        run: python3 apply_patches.py src
+        run: python3 apply_patches.py src cuktech_src
 
       - name: Build bread-compact-wifi-lcd firmware
         shell: bash
@@ -34,7 +38,7 @@ jobs:
       - name: Upload firmware artifact
         uses: actions/upload-artifact@v4
         with:
-          name: xiaozhi-h0a-jarvis-st7735
+          name: xiaozhi-h0a-jarvis-st7735-cuktech
           path: src/build/merged-binary.bin
           if-no-files-found: error
           retention-days: 30
