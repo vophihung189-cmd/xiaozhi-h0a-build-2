@@ -2107,7 +2107,7 @@ void CuktechBridgeTask(void* arg) {
 void CuktechBridge::Start() {
     if (started_) return;
     started_ = true;
-    xTaskCreatePinnedToCore(CuktechBridgeTask, "cuktech_bridge", 5120, nullptr, 2, nullptr, 0);
+    xTaskCreatePinnedToCore(CuktechBridgeTask, "cuktech_bridge", 8192, nullptr, 2, nullptr, 0);
     ESP_LOGI(TAG, "CuktechBridge task started");
 }
 """
