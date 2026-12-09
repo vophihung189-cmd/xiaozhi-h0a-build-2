@@ -124,6 +124,10 @@ def patch_compact_wifi_board_lcd(root: Path) -> None:
     new_pclk = "        io_config.pclk_hz = 20 * 1000 * 1000;"
     text = replace_exact(text, old_pclk, new_pclk, "compact_wifi_board_lcd.cc:pclk")
 
+    old_tx = "        buscfg.max_transfer_sz = DISPLAY_WIDTH * DISPLAY_HEIGHT * sizeof(uint16_t);"
+    new_tx = "        buscfg.max_transfer_sz = DISPLAY_WIDTH * 20 * sizeof(uint16_t);"
+    text = replace_exact(text, old_tx, new_tx, "compact_wifi_board_lcd.cc:max_transfer_sz")
+
     old_btns = (
         "    void InitializeButtons() {\n"
         "        boot_button_.OnMultipleClick([this]() {\n"
@@ -248,6 +252,10 @@ def patch_board_config_json(root: Path) -> None:
                     "CONFIG_BT_NIMBLE_ATT_PREFERRED_MTU=247",
                     "CONFIG_BT_NIMBLE_MEM_ALLOC_MODE_EXTERNAL=y",
                     "CONFIG_BT_NIMBLE_HOST_TASK_STACK_SIZE=5120",
+                    "CONFIG_BT_NIMBLE_MSYS_1_BLOCK_COUNT=12",
+                    "CONFIG_BT_NIMBLE_MSYS_2_BLOCK_COUNT=12",
+                    "CONFIG_BT_NIMBLE_MAX_BONDS=2",
+                    "CONFIG_BT_NIMBLE_MAX_CCCDS=8",
                     "CONFIG_MBEDTLS_CCM_C=y",
                 ],
             }
@@ -403,6 +411,7 @@ def patch_weather_service_cc(root: Path) -> None:
 
 #include <esp_log.h>
 #include <esp_http_client.h>
+#include <esp_timer.h>
 #include <cJSON.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
@@ -853,7 +862,6 @@ void WeatherUI::SetupIdleUI(lv_obj_t* parent, int screen_width, int screen_heigh
     lv_obj_set_style_text_font(lbl_mood_, &font_puhui_basic_14_1, 0);
     lv_obj_set_style_text_color(lbl_mood_, lv_color_hex(COL_INK), 0);
     lv_obj_set_style_text_align(lbl_mood_, LV_TEXT_ALIGN_CENTER, 0);
-    lv_label_set_long_mode(lbl_mood_, LV_LABEL_LONG_SCROLL_CIRCULAR);
     lv_label_set_text(lbl_mood_, "ĐỢI HA");
     lv_obj_center(lbl_mood_);
 
@@ -959,7 +967,6 @@ void WeatherUI::SetupIdleUI(lv_obj_t* parent, int screen_width, int screen_heigh
     lv_obj_set_style_text_font(lbl_a1_status_, &font_puhui_basic_14_1, 0);
     lv_obj_set_style_text_color(lbl_a1_status_, lv_color_hex(COL_BAMBU), 0);
     lv_obj_set_style_text_align(lbl_a1_status_, LV_TEXT_ALIGN_CENTER, 0);
-    lv_label_set_long_mode(lbl_a1_status_, LV_LABEL_LONG_SCROLL_CIRCULAR);
     lv_label_set_text(lbl_a1_status_, "ĐANG IN");
     lv_obj_align(lbl_a1_status_, LV_ALIGN_BOTTOM_MID, 0, -2);
 
@@ -1017,7 +1024,7 @@ void WeatherUI::SetupIdleUI(lv_obj_t* parent, int screen_width, int screen_heigh
     anim_timer_ = lv_timer_create([](lv_timer_t* t) {
         auto* self = static_cast<WeatherUI*>(lv_timer_get_user_data(t));
         if (self) self->OnAnimTick();
-    }, 250, this);
+    }, 500, this);
     lv_timer_pause(anim_timer_);
 }
 
@@ -1417,7 +1424,7 @@ def patch_application_cc(root: Path) -> None:
     )
     new_weather_task = (
         "void Application::StartWeatherIdleTask() {\n"
-        "    xTaskCreate([](void* arg) {\n"
+        "    xTaskCreatePinnedToCore([](void* arg) {\n"
         "        Application* app = static_cast<Application*>(arg);\n"
         "        int tick_count = 0;\n"
         "        while (true) {\n"
@@ -1456,7 +1463,7 @@ def patch_application_cc(root: Path) -> None:
         "            }\n"
         "        }\n"
         "        vTaskDelete(NULL);\n"
-        '    }, "weather_idle_task", 1024 * 6, this, 2, &weather_idle_task_handle_);\n'
+        '    }, "weather_idle_task", 4096, this, 2, &weather_idle_task_handle_, 0);\n'
         "}"
     )
     text = replace_exact(text, old_weather_task, new_weather_task, "application.cc:StartWeatherIdleTask")
@@ -1731,6 +1738,7 @@ def install_cuktech_ble(root: Path, cuktech_root: Path) -> None:
 
 #include <esp_log.h>
 #include <esp_http_client.h>
+#include <esp_timer.h>
 #include <cJSON.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
@@ -1957,14 +1965,17 @@ void CuktechBridgeTask(void* arg) {
         ble.set_enable_controlling(true);
     }
 
-    int ticks = 0;
+    int64_t last_sync_ms = 0;
+    int sync_count = 0;
     while (true) {
         ble.loop();
         vTaskDelay(pdMS_TO_TICKS(50));
-        ticks++;
 
-        if (ticks % 40 != 0) continue;
+        int64_t now_ms = esp_timer_get_time() / 1000;
+        if (last_sync_ms != 0 && (now_ms - last_sync_ms) < 2500) continue;
         if (!WifiStation::GetInstance().IsConnected()) continue;
+        last_sync_ms = now_ms;
+        sync_count++;
 
         cJSON* root = cJSON_CreateObject();
         cJSON_AddBoolToObject(root, "connected", ent.connected.state);
@@ -2076,6 +2087,12 @@ void CuktechBridgeTask(void* arg) {
                             cJSON_Delete(rjson);
                         }
                     }
+                    if (sync_count == 1 || sync_count % 4 == 0) {
+                        ESP_LOGI(TAG, "Synced HA: conn=%d power=%.1fW status=%s",
+                                 ent.connected.state ? 1 : 0,
+                                 ent.total_power.state,
+                                 ent.ble_status.state.empty() ? "idle" : ent.ble_status.state.c_str());
+                    }
                 }
                 esp_http_client_close(client);
             }
@@ -2090,12 +2107,68 @@ void CuktechBridgeTask(void* arg) {
 void CuktechBridge::Start() {
     if (started_) return;
     started_ = true;
-    xTaskCreate(CuktechBridgeTask, "cuktech_bridge", 8192, nullptr, 2, nullptr);
+    xTaskCreatePinnedToCore(CuktechBridgeTask, "cuktech_bridge", 5120, nullptr, 2, nullptr, 0);
     ESP_LOGI(TAG, "CuktechBridge task started");
 }
 """
     (dst_dir / "cuktech_bridge.cc").write_text(bridge_cc, encoding="utf-8")
     print(f"[OK] Installed Cuktech BLE + Bridge into {dst_dir}")
+
+
+def patch_lcd_display_cc(root: Path) -> None:
+    path = root / "main" / "display" / "lcd_display.cc"
+    text = path.read_text(encoding="utf-8")
+
+    old_port = (
+        "    lvgl_port_cfg_t port_cfg = ESP_LVGL_PORT_INIT_CONFIG();\n"
+        "    port_cfg.task_priority = 1;\n"
+        "#if CONFIG_SOC_CPU_CORES_NUM > 1"
+    )
+    new_port = (
+        "    lvgl_port_cfg_t port_cfg = ESP_LVGL_PORT_INIT_CONFIG();\n"
+        "    port_cfg.task_priority = 1;\n"
+        "    port_cfg.timer_period_ms = 20;\n"
+        "#if CONFIG_SOC_CPU_CORES_NUM > 1"
+    )
+    text = replace_exact(text, old_port, new_port, "lcd_display.cc:timer_period")
+
+    old_disp = (
+        "        .buffer_size = static_cast<uint32_t>(width_ * 40),\n"
+        "        .double_buffer = true,\n"
+        "        .trans_size = 40,\n"
+        "        .hres = static_cast<uint32_t>(width_),\n"
+        "        .vres = static_cast<uint32_t>(height_),\n"
+        "        .monochrome = false,\n"
+        "        .rotation = {\n"
+        "            .swap_xy = swap_xy,\n"
+        "            .mirror_x = mirror_x,\n"
+        "            .mirror_y = mirror_y,\n"
+        "        },\n"
+        "        .color_format = LV_COLOR_FORMAT_RGB565,\n"
+        "        .flags = {\n"
+        "            .buff_dma = 1,\n"
+        "            .buff_spiram = 1,"
+    )
+    new_disp = (
+        "        .buffer_size = static_cast<uint32_t>(width_ * 20),\n"
+        "        .double_buffer = false,\n"
+        "        .trans_size = 0,\n"
+        "        .hres = static_cast<uint32_t>(width_),\n"
+        "        .vres = static_cast<uint32_t>(height_),\n"
+        "        .monochrome = false,\n"
+        "        .rotation = {\n"
+        "            .swap_xy = swap_xy,\n"
+        "            .mirror_x = mirror_x,\n"
+        "            .mirror_y = mirror_y,\n"
+        "        },\n"
+        "        .color_format = LV_COLOR_FORMAT_RGB565,\n"
+        "        .flags = {\n"
+        "            .buff_dma = 1,\n"
+        "            .buff_spiram = 0,"
+    )
+    text = replace_exact(text, old_disp, new_disp, "lcd_display.cc:dma_buffer")
+    path.write_text(text, encoding="utf-8")
+    print(f"[OK] Patched {path}")
 
 
 def main() -> int:
@@ -2116,6 +2189,7 @@ def main() -> int:
     install_cuktech_ble(root, cuktech_root)
     patch_board_config_h(root)
     patch_compact_wifi_board_lcd(root)
+    patch_lcd_display_cc(root)
     patch_board_config_json(root)
     patch_main_cmakelists(root)
     patch_weather_model_h(root)
