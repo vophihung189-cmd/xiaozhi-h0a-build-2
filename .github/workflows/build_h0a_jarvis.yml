@@ -1,4 +1,4 @@
-name: Build Xiaozhi H0A (Jarvis + 10s Silent + VN Music)
+name: Build Xiaozhi H0A (Jarvis + ST7735 1.8" CO2 Cute + VN Music)
 
 on:
   workflow_dispatch:
@@ -21,12 +21,12 @@ jobs:
       - name: Apply custom patches
         run: python3 apply_patches.py src
 
-      - name: Build bread-compact-wifi firmware
+      - name: Build bread-compact-wifi-lcd firmware
         shell: bash
         run: |
           source $IDF_PATH/export.sh
           cd src
-          python scripts/release.py bread-compact-wifi --name bread-compact-wifi
+          python scripts/release.py bread-compact-wifi-lcd --name bread-compact-wifi-lcd
 
       - name: Verify build output
         run: ls -lh src/build/merged-binary.bin
@@ -34,7 +34,7 @@ jobs:
       - name: Upload firmware artifact
         uses: actions/upload-artifact@v4
         with:
-          name: xiaozhi-h0a-jarvis-music
+          name: xiaozhi-h0a-jarvis-st7735
           path: src/build/merged-binary.bin
           if-no-files-found: error
           retention-days: 30
