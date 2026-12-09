@@ -126,6 +126,7 @@ def patch_compact_wifi_board_lcd(root: Path) -> None:
         "#include <driver/spi_master.h>\n"
         "#include <driver/gpio.h>\n"
         "#include <esp_heap_caps.h>\n"
+        "#include <esp_rom_sys.h>\n"
         "#include <esp_lcd_panel_interface.h>\n"
         "#include <esp_lcd_panel_io_interface.h>\n"
         "#include <freertos/FreeRTOS.h>\n"
@@ -151,7 +152,6 @@ struct St7735EsphomePanel {
     esp_lcd_panel_t base;
     St7735EsphomeIo* io;
     gpio_num_t rst_pin;
-    uint16_t* fb;
 };
 
 static void st7735_spi_write(St7735EsphomeIo* io, const uint8_t* data, size_t len) {
@@ -166,7 +166,9 @@ static void st7735_spi_write(St7735EsphomeIo* io, const uint8_t* data, size_t le
             break;
         }
         size_t chunk = std::min<size_t>(len, 4092);
-        memcpy(io->dma_buf, data, chunk);
+        if (data != io->dma_buf) {
+            memcpy(io->dma_buf, data, chunk);
+        }
         t.length = chunk * 8;
         t.tx_buffer = io->dma_buf;
         ESP_ERROR_CHECK(spi_device_polling_start(io->spi, &t, portMAX_DELAY));
@@ -178,18 +180,26 @@ static void st7735_spi_write(St7735EsphomeIo* io, const uint8_t* data, size_t le
 
 static void st7735_cmd(St7735EsphomeIo* io, uint8_t cmd) {
     gpio_set_level(io->dc_pin, 0);
+    esp_rom_delay_us(2);
     gpio_set_level(io->cs_pin, 0);
+    esp_rom_delay_us(2);
     st7735_spi_write(io, &cmd, 1);
+    esp_rom_delay_us(3);
     gpio_set_level(io->cs_pin, 1);
+    esp_rom_delay_us(2);
     gpio_set_level(io->dc_pin, 1);
 }
 
 static void st7735_data(St7735EsphomeIo* io, const uint8_t* data, size_t len) {
     if (!data || len == 0) return;
     gpio_set_level(io->dc_pin, 1);
+    esp_rom_delay_us(2);
     gpio_set_level(io->cs_pin, 0);
+    esp_rom_delay_us(2);
     st7735_spi_write(io, data, len);
+    esp_rom_delay_us(3);
     gpio_set_level(io->cs_pin, 1);
+    esp_rom_delay_us(2);
 }
 
 static void st7735_send_cmd(St7735EsphomeIo* io, uint8_t cmd, const uint8_t* data, size_t len) {
@@ -328,32 +338,44 @@ static esp_err_t st7735_panel_draw_bitmap(esp_lcd_panel_t* panel_h, int x_start,
     if (x_end > 160) x_end = 160;
     if (y_end > 128) y_end = 128;
 
-    if (x_start >= x_end || y_start >= y_end || orig_w <= 0 || !color_data || !p->fb) {
+    if (x_start >= x_end || y_start >= y_end || orig_w <= 0 || !color_data || !io->dma_buf) {
         if (io->on_color_trans_done) {
             io->on_color_trans_done(&io->base, nullptr, io->user_ctx);
         }
         return ESP_OK;
     }
 
-    // Update native 128x160 PSRAM framebuffer with exact ESPHome rotation: 90 (px = 127 - ly, py = lx)
+    int lh = y_end - y_start;
+    int max_cols = std::max(1, 1920 / lh); // <= 3840 bytes per strip -> always 1 single DMA transfer per CS pulse
     const uint16_t* src = static_cast<const uint16_t*>(color_data);
-    for (int ly = y_start; ly < y_end; ++ly) {
-        int px = 127 - ly;
-        const uint16_t* src_row = src + (ly - src_y0) * orig_w;
-        for (int lx = x_start; lx < x_end; ++lx) {
-            p->fb[lx * 128 + px] = src_row[lx - src_x0];
-        }
-    }
+    uint16_t* rot_buf = reinterpret_cast<uint16_t*>(io->dma_buf);
 
-    // Flush full-width native rows (0..127) matching man-hinh-co2-cute ILI9XXXDisplay::display_()
-    const uint8_t caset[4] = {0, 0, 0, 127};
-    const uint8_t paset[4] = {0, static_cast<uint8_t>(x_start), 0, static_cast<uint8_t>(x_end - 1)};
     ESP_ERROR_CHECK(spi_device_acquire_bus(io->spi, portMAX_DELAY));
-    st7735_send_cmd(io, 0x2A, caset, 4);
-    st7735_send_cmd(io, 0x2B, paset, 4);
-    st7735_send_cmd(io, 0x2C,
-                    reinterpret_cast<const uint8_t*>(p->fb + x_start * 128),
-                    static_cast<size_t>((x_end - x_start) * 128 * 2));
+    for (int cx = x_start; cx < x_end; cx += max_cols) {
+        int cx_end = std::min(x_end, cx + max_cols);
+        int pw = lh;
+        int ph = cx_end - cx;
+        uint8_t px1 = static_cast<uint8_t>(128 - y_end);
+        uint8_t px2 = static_cast<uint8_t>(127 - y_start);
+        uint8_t py1 = static_cast<uint8_t>(cx);
+        uint8_t py2 = static_cast<uint8_t>(cx_end - 1);
+
+        // Exact ESPHome rotation: 90 (px = 127 - ly, py = lx)
+        for (int ry = 0; ry < ph; ++ry) {
+            int lx = cx + ry;
+            uint16_t* dst_row = rot_buf + ry * pw;
+            for (int rx = 0; rx < pw; ++rx) {
+                int ly = (y_end - 1) - rx;
+                dst_row[rx] = src[(ly - src_y0) * orig_w + (lx - src_x0)];
+            }
+        }
+
+        const uint8_t caset[4] = {0, px1, 0, px2};
+        const uint8_t paset[4] = {0, py1, 0, py2};
+        st7735_send_cmd(io, 0x2A, caset, 4);
+        st7735_send_cmd(io, 0x2B, paset, 4);
+        st7735_send_cmd(io, 0x2C, io->dma_buf, static_cast<size_t>(pw * ph * 2));
+    }
     spi_device_release_bus(io->spi);
 
     if (io->on_color_trans_done) {
@@ -393,7 +415,6 @@ static esp_err_t st7735_panel_noop_gap(esp_lcd_panel_t*, int, int) { return ESP_
 
 static esp_err_t st7735_panel_del(esp_lcd_panel_t* panel_h) {
     auto* p = reinterpret_cast<St7735EsphomePanel*>(panel_h);
-    if (p->fb) heap_caps_free(p->fb);
     heap_caps_free(p);
     return ESP_OK;
 }
@@ -467,7 +488,7 @@ class CompactWifiBoardLCD : public WifiBoard {"""
         "            io_conf.mode = GPIO_MODE_OUTPUT;\n"
         "            io_conf.pin_bit_mask = (1ULL << pin);\n"
         "            gpio_config(&io_conf);\n"
-        "            gpio_set_drive_capability(pin, GPIO_DRIVE_CAP_2);\n"
+        "            gpio_set_drive_capability(pin, GPIO_DRIVE_CAP_0);\n"
         "            gpio_set_level(pin, level);\n"
         "        };\n"
         "        cfg_out(DISPLAY_CS_PIN, 1);\n"
@@ -476,12 +497,15 @@ class CompactWifiBoardLCD : public WifiBoard {"""
         "\n"
         "        spi_device_interface_config_t devcfg = {};\n"
         "        devcfg.mode = DISPLAY_SPI_MODE;\n"
-        "        devcfg.clock_speed_hz = 8 * 1000 * 1000;\n"
+        "        devcfg.clock_speed_hz = 4 * 1000 * 1000;\n"
         "        devcfg.spics_io_num = -1;\n"
-        "        devcfg.flags = SPI_DEVICE_HALFDUPLEX | SPI_DEVICE_NO_DUMMY;\n"
+        "        devcfg.flags = 0;\n"
         "        devcfg.queue_size = 1;\n"
         "        spi_device_handle_t spi_dev = nullptr;\n"
         "        ESP_ERROR_CHECK(spi_bus_add_device(DISPLAY_SPI_HOST, &devcfg, &spi_dev));\n"
+        "        // Dampen SCLK & MOSI slew rate (internal ~70-ohm series termination) after SPI init\n"
+        "        gpio_set_drive_capability(DISPLAY_CLK_PIN, GPIO_DRIVE_CAP_0);\n"
+        "        gpio_set_drive_capability(DISPLAY_MOSI_PIN, GPIO_DRIVE_CAP_0);\n"
         "\n"
         "        auto* io = static_cast<St7735EsphomeIo*>(heap_caps_calloc(1, sizeof(St7735EsphomeIo), MALLOC_CAP_8BIT));\n"
         "        io->spi = spi_dev;\n"
@@ -497,7 +521,6 @@ class CompactWifiBoardLCD : public WifiBoard {"""
         "        auto* p = static_cast<St7735EsphomePanel*>(heap_caps_calloc(1, sizeof(St7735EsphomePanel), MALLOC_CAP_8BIT));\n"
         "        p->io = io;\n"
         "        p->rst_pin = DISPLAY_RST_PIN;\n"
-        "        p->fb = static_cast<uint16_t*>(heap_caps_calloc(128 * 160, sizeof(uint16_t), MALLOC_CAP_SPIRAM));\n"
         "        p->base.reset = st7735_panel_reset;\n"
         "        p->base.init = st7735_panel_init;\n"
         "        p->base.del = st7735_panel_del;\n"
@@ -513,7 +536,7 @@ class CompactWifiBoardLCD : public WifiBoard {"""
         "        esp_lcd_panel_handle_t panel = &p->base;\n"
         "        esp_lcd_panel_reset(panel);\n"
         "        esp_lcd_panel_init(panel);\n"
-        "        ESP_LOGI(TAG, \"ST7735 ESPHome full-FB polling driver initialized (160x128 RGB 8MHz)\");\n"
+        "        ESP_LOGI(TAG, \"ST7735 damped full-duplex driver initialized (160x128 RGB 4MHz DRIVE_CAP_0)\");\n"
         "        display_ = new SpiLcdDisplay(panel_io, panel,\n"
         "                                    DISPLAY_WIDTH, DISPLAY_HEIGHT, 0, 0, false, false, false);\n"
         "    }"
