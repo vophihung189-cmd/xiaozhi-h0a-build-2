@@ -86,9 +86,9 @@ def patch_board_config_h(root: Path) -> None:
         "#define LCD_TYPE_ST7789_SERIAL\n"
         "#define DISPLAY_WIDTH   160\n"
         "#define DISPLAY_HEIGHT  128\n"
-        "#define DISPLAY_MIRROR_X true\n"
+        "#define DISPLAY_MIRROR_X false\n"
         "#define DISPLAY_MIRROR_Y false\n"
-        "#define DISPLAY_SWAP_XY true\n"
+        "#define DISPLAY_SWAP_XY false\n"
         "#define DISPLAY_INVERT_COLOR    false\n"
         "#define DISPLAY_RGB_ORDER  LCD_RGB_ELEMENT_ORDER_BGR\n"
         "#define DISPLAY_OFFSET_X  0\n"
@@ -123,64 +123,400 @@ def patch_compact_wifi_board_lcd(root: Path) -> None:
     old_inc = "#include <driver/spi_common.h>"
     new_inc = (
         "#include <driver/spi_common.h>\n"
+        "#include <driver/spi_master.h>\n"
+        "#include <driver/gpio.h>\n"
+        "#include <esp_heap_caps.h>\n"
+        "#include <esp_lcd_panel_interface.h>\n"
+        "#include <esp_lcd_panel_io_interface.h>\n"
         "#include <freertos/FreeRTOS.h>\n"
-        "#include <freertos/task.h>"
+        "#include <freertos/task.h>\n"
+        "#include <algorithm>\n"
+        "#include <cstring>"
     )
     text = replace_exact(text, old_inc, new_inc, "compact_wifi_board_lcd.cc:freertos_inc")
 
-    old_pclk = "        io_config.pclk_hz = 40 * 1000 * 1000;"
-    new_pclk = "        io_config.pclk_hz = 10 * 1000 * 1000;"
-    text = replace_exact(text, old_pclk, new_pclk, "compact_wifi_board_lcd.cc:pclk")
+    old_class = "class CompactWifiBoardLCD : public WifiBoard {"
+    new_class = r"""namespace {
+struct St7735EsphomeIo {
+    esp_lcd_panel_io_t base;
+    spi_device_handle_t spi;
+    gpio_num_t cs_pin;
+    gpio_num_t dc_pin;
+    esp_lcd_panel_io_color_trans_done_cb_t on_color_trans_done;
+    void* user_ctx;
+};
+
+struct St7735EsphomePanel {
+    esp_lcd_panel_t base;
+    St7735EsphomeIo* io;
+    gpio_num_t rst_pin;
+    uint16_t* rot_buf;
+};
+
+static void st7735_spi_write(spi_device_handle_t spi, const uint8_t* data, size_t len) {
+    while (len > 0) {
+        size_t chunk = std::min<size_t>(len, 4092);
+        spi_transaction_t t = {};
+        t.length = chunk * 8;
+        t.tx_buffer = data;
+        ESP_ERROR_CHECK(spi_device_polling_start(spi, &t, portMAX_DELAY));
+        ESP_ERROR_CHECK(spi_device_polling_end(spi, portMAX_DELAY));
+        data += chunk;
+        len -= chunk;
+    }
+}
+
+static void st7735_cmd(St7735EsphomeIo* io, uint8_t cmd) {
+    gpio_set_level(io->dc_pin, 0);
+    gpio_set_level(io->cs_pin, 0);
+    st7735_spi_write(io->spi, &cmd, 1);
+    gpio_set_level(io->cs_pin, 1);
+    gpio_set_level(io->dc_pin, 1);
+}
+
+static void st7735_data(St7735EsphomeIo* io, const uint8_t* data, size_t len) {
+    if (!data || len == 0) return;
+    gpio_set_level(io->dc_pin, 1);
+    gpio_set_level(io->cs_pin, 0);
+    st7735_spi_write(io->spi, data, len);
+    gpio_set_level(io->cs_pin, 1);
+}
+
+static void st7735_send_cmd(St7735EsphomeIo* io, uint8_t cmd, const uint8_t* data, size_t len) {
+    st7735_cmd(io, cmd);
+    if (data && len > 0) {
+        st7735_data(io, data, len);
+    }
+}
+
+static esp_err_t st7735_io_rx_param(esp_lcd_panel_io_t* io, int lcd_cmd, void* param, size_t param_size) {
+    (void)io; (void)lcd_cmd; (void)param; (void)param_size;
+    return ESP_ERR_NOT_SUPPORTED;
+}
+
+static esp_err_t st7735_io_tx_param(esp_lcd_panel_io_t* io_h, int lcd_cmd, const void* param, size_t param_size) {
+    auto* io = reinterpret_cast<St7735EsphomeIo*>(io_h);
+    ESP_ERROR_CHECK(spi_device_acquire_bus(io->spi, portMAX_DELAY));
+    if (lcd_cmd >= 0) {
+        st7735_cmd(io, static_cast<uint8_t>(lcd_cmd));
+    }
+    if (param && param_size > 0) {
+        st7735_data(io, static_cast<const uint8_t*>(param), param_size);
+    }
+    spi_device_release_bus(io->spi);
+    return ESP_OK;
+}
+
+static esp_err_t st7735_io_tx_color(esp_lcd_panel_io_t* io_h, int lcd_cmd, const void* color, size_t color_size) {
+    auto* io = reinterpret_cast<St7735EsphomeIo*>(io_h);
+    ESP_ERROR_CHECK(spi_device_acquire_bus(io->spi, portMAX_DELAY));
+    if (lcd_cmd >= 0) {
+        st7735_cmd(io, static_cast<uint8_t>(lcd_cmd));
+    }
+    if (color && color_size > 0) {
+        st7735_data(io, static_cast<const uint8_t*>(color), color_size);
+    }
+    spi_device_release_bus(io->spi);
+    if (io->on_color_trans_done) {
+        io->on_color_trans_done(&io->base, nullptr, io->user_ctx);
+    }
+    return ESP_OK;
+}
+
+static esp_err_t st7735_io_register_cbs(esp_lcd_panel_io_t* io_h, const esp_lcd_panel_io_callbacks_t* cbs, void* user_ctx) {
+    auto* io = reinterpret_cast<St7735EsphomeIo*>(io_h);
+    io->on_color_trans_done = cbs ? cbs->on_color_trans_done : nullptr;
+    io->user_ctx = user_ctx;
+    return ESP_OK;
+}
+
+static esp_err_t st7735_io_del(esp_lcd_panel_io_t* io_h) {
+    auto* io = reinterpret_cast<St7735EsphomeIo*>(io_h);
+    if (io->spi) {
+        spi_bus_remove_device(io->spi);
+    }
+    heap_caps_free(io);
+    return ESP_OK;
+}
+
+static esp_err_t st7735_panel_reset(esp_lcd_panel_t* panel_h) {
+    auto* p = reinterpret_cast<St7735EsphomePanel*>(panel_h);
+    if (p->rst_pin != GPIO_NUM_NC) {
+        gpio_set_level(p->rst_pin, 0);
+        vTaskDelay(pdMS_TO_TICKS(20));
+        gpio_set_level(p->rst_pin, 1);
+        vTaskDelay(pdMS_TO_TICKS(20));
+    }
+    return ESP_OK;
+}
+
+static esp_err_t st7735_panel_init(esp_lcd_panel_t* panel_h) {
+    auto* p = reinterpret_cast<St7735EsphomePanel*>(panel_h);
+    auto* io = p->io;
+    ESP_ERROR_CHECK(spi_device_acquire_bus(io->spi, portMAX_DELAY));
+
+    // Exact INITCMD_ST7735 from man-hinh-co2-cute (no 0xB0 RAMCTRL!)
+    st7735_send_cmd(io, 0x01, nullptr, 0); // SWRESET
+    vTaskDelay(pdMS_TO_TICKS(10));
+    st7735_send_cmd(io, 0x11, nullptr, 0); // SLPOUT
+    vTaskDelay(pdMS_TO_TICKS(10));
+
+    const uint8_t pixfmt[]  = {0x05};
+    const uint8_t frmctr1[] = {0x01, 0x2C, 0x2D};
+    const uint8_t frmctr2[] = {0x01, 0x2C, 0x2D};
+    const uint8_t frmctr3[] = {0x01, 0x2C, 0x2D, 0x01, 0x2C, 0x2D};
+    const uint8_t invctr[]  = {0x07};
+    const uint8_t pwctr1[]  = {0xA2, 0x02, 0x84};
+    const uint8_t pwctr2[]  = {0xC5};
+    const uint8_t pwctr3[]  = {0x0A, 0x00};
+    const uint8_t pwctr4[]  = {0x8A, 0x2A};
+    const uint8_t pwctr5[]  = {0x8A, 0xEE};
+    const uint8_t vmctr1[]  = {0x0E};
+    const uint8_t gmctrp1[] = {0x02, 0x1C, 0x07, 0x12, 0x37, 0x32, 0x29, 0x2D,
+                               0x29, 0x25, 0x2B, 0x39, 0x00, 0x01, 0x03, 0x10};
+    const uint8_t gmctrn1[] = {0x03, 0x1D, 0x07, 0x06, 0x2E, 0x2C, 0x29, 0x2D,
+                               0x2E, 0x2E, 0x37, 0x3F, 0x00, 0x00, 0x02, 0x10};
+    const uint8_t madctl0[] = {0x00};
+    const uint8_t madctl8[] = {0x08}; // BGR, MV=0, MX=0, MY=0 (SW 90-deg rotation)
+
+    st7735_send_cmd(io, 0x3A, pixfmt, sizeof(pixfmt));
+    st7735_send_cmd(io, 0xB1, frmctr1, sizeof(frmctr1));
+    st7735_send_cmd(io, 0xB2, frmctr2, sizeof(frmctr2));
+    st7735_send_cmd(io, 0xB3, frmctr3, sizeof(frmctr3));
+    st7735_send_cmd(io, 0xB4, invctr, sizeof(invctr));
+    st7735_send_cmd(io, 0xC0, pwctr1, sizeof(pwctr1));
+    st7735_send_cmd(io, 0xC1, pwctr2, sizeof(pwctr2));
+    st7735_send_cmd(io, 0xC2, pwctr3, sizeof(pwctr3));
+    st7735_send_cmd(io, 0xC3, pwctr4, sizeof(pwctr4));
+    st7735_send_cmd(io, 0xC4, pwctr5, sizeof(pwctr5));
+    st7735_send_cmd(io, 0xC5, vmctr1, sizeof(vmctr1));
+    st7735_send_cmd(io, 0xE0, gmctrp1, sizeof(gmctrp1));
+    st7735_send_cmd(io, 0xE1, gmctrn1, sizeof(gmctrn1));
+    st7735_send_cmd(io, 0x36, madctl0, sizeof(madctl0));
+    st7735_send_cmd(io, 0x13, nullptr, 0); // NORON
+    vTaskDelay(pdMS_TO_TICKS(10));
+    st7735_send_cmd(io, 0x29, nullptr, 0); // DISPON
+    vTaskDelay(pdMS_TO_TICKS(10));
+    st7735_send_cmd(io, 0x36, madctl8, sizeof(madctl8));
+    st7735_send_cmd(io, 0x20, nullptr, 0); // INVOFF
+
+    spi_device_release_bus(io->spi);
+    return ESP_OK;
+}
+
+static esp_err_t st7735_panel_draw_bitmap(esp_lcd_panel_t* panel_h, int x_start, int y_start, int x_end, int y_end, const void* color_data) {
+    auto* p = reinterpret_cast<St7735EsphomePanel*>(panel_h);
+    auto* io = p->io;
+    int src_x0 = x_start;
+    int src_y0 = y_start;
+    int orig_w = x_end - x_start;
+
+    if (x_start < 0) x_start = 0;
+    if (y_start < 0) y_start = 0;
+    if (x_end > 160) x_end = 160;
+    if (y_end > 128) y_end = 128;
+
+    if (x_start >= x_end || y_start >= y_end || orig_w <= 0 || !color_data) {
+        if (io->on_color_trans_done) {
+            io->on_color_trans_done(&io->base, nullptr, io->user_ctx);
+        }
+        return ESP_OK;
+    }
+
+    int lh = y_end - y_start;
+    int max_cols = std::max(1, 1920 / lh);
+    const uint16_t* src = static_cast<const uint16_t*>(color_data);
+
+    ESP_ERROR_CHECK(spi_device_acquire_bus(io->spi, portMAX_DELAY));
+    for (int cx = x_start; cx < x_end; cx += max_cols) {
+        int cx_end = std::min(x_end, cx + max_cols);
+        int pw = lh;
+        int ph = cx_end - cx;
+        uint16_t px1 = static_cast<uint16_t>(128 - y_end);
+        uint16_t px2 = static_cast<uint16_t>(127 - y_start);
+        uint16_t py1 = static_cast<uint16_t>(cx);
+        uint16_t py2 = static_cast<uint16_t>(cx_end - 1);
+
+        // Software 90-deg rotation matching ESPHome man-hinh-co2-cute: px = 127 - ly, py = lx
+        for (int ry = 0; ry < ph; ++ry) {
+            int lx = cx + ry;
+            uint16_t* dst_row = p->rot_buf + ry * pw;
+            for (int rx = 0; rx < pw; ++rx) {
+                int ly = (y_end - 1) - rx;
+                dst_row[rx] = src[(ly - src_y0) * orig_w + (lx - src_x0)];
+            }
+        }
+
+        const uint8_t caset[4] = {0, static_cast<uint8_t>(px1), 0, static_cast<uint8_t>(px2)};
+        const uint8_t paset[4] = {0, static_cast<uint8_t>(py1), 0, static_cast<uint8_t>(py2)};
+        st7735_send_cmd(io, 0x2A, caset, 4);
+        st7735_send_cmd(io, 0x2B, paset, 4);
+        st7735_send_cmd(io, 0x2C, reinterpret_cast<const uint8_t*>(p->rot_buf), static_cast<size_t>(pw * ph * 2));
+    }
+    spi_device_release_bus(io->spi);
+
+    if (io->on_color_trans_done) {
+        io->on_color_trans_done(&io->base, nullptr, io->user_ctx);
+    }
+    return ESP_OK;
+}
+
+static esp_err_t st7735_panel_invert_color(esp_lcd_panel_t* panel_h, bool invert) {
+    auto* p = reinterpret_cast<St7735EsphomePanel*>(panel_h);
+    ESP_ERROR_CHECK(spi_device_acquire_bus(p->io->spi, portMAX_DELAY));
+    st7735_send_cmd(p->io, invert ? 0x21 : 0x20, nullptr, 0);
+    spi_device_release_bus(p->io->spi);
+    return ESP_OK;
+}
+
+static esp_err_t st7735_panel_disp_on_off(esp_lcd_panel_t* panel_h, bool on) {
+    auto* p = reinterpret_cast<St7735EsphomePanel*>(panel_h);
+    ESP_ERROR_CHECK(spi_device_acquire_bus(p->io->spi, portMAX_DELAY));
+    st7735_send_cmd(p->io, on ? 0x29 : 0x28, nullptr, 0);
+    spi_device_release_bus(p->io->spi);
+    return ESP_OK;
+}
+
+static esp_err_t st7735_panel_disp_sleep(esp_lcd_panel_t* panel_h, bool sleep) {
+    auto* p = reinterpret_cast<St7735EsphomePanel*>(panel_h);
+    ESP_ERROR_CHECK(spi_device_acquire_bus(p->io->spi, portMAX_DELAY));
+    st7735_send_cmd(p->io, sleep ? 0x10 : 0x11, nullptr, 0);
+    spi_device_release_bus(p->io->spi);
+    vTaskDelay(pdMS_TO_TICKS(120));
+    return ESP_OK;
+}
+
+static esp_err_t st7735_panel_noop_mirror(esp_lcd_panel_t*, bool, bool) { return ESP_OK; }
+static esp_err_t st7735_panel_noop_swap(esp_lcd_panel_t*, bool) { return ESP_OK; }
+static esp_err_t st7735_panel_noop_gap(esp_lcd_panel_t*, int, int) { return ESP_OK; }
+
+static esp_err_t st7735_panel_del(esp_lcd_panel_t* panel_h) {
+    auto* p = reinterpret_cast<St7735EsphomePanel*>(panel_h);
+    if (p->rot_buf) heap_caps_free(p->rot_buf);
+    heap_caps_free(p);
+    return ESP_OK;
+}
+} // namespace
+
+class CompactWifiBoardLCD : public WifiBoard {"""
+    text = replace_exact(text, old_class, new_class, "compact_wifi_board_lcd.cc:st7735_driver")
 
     old_tx = "        buscfg.max_transfer_sz = DISPLAY_WIDTH * DISPLAY_HEIGHT * sizeof(uint16_t);"
-    new_tx = "        buscfg.max_transfer_sz = DISPLAY_WIDTH * 40 * sizeof(uint16_t);"
+    new_tx = "        buscfg.max_transfer_sz = 4092;"
     text = replace_exact(text, old_tx, new_tx, "compact_wifi_board_lcd.cc:max_transfer_sz")
 
-    old_panel_init = (
+    old_init_lcd = (
+        "    void InitializeLcdDisplay() {\n"
+        "        esp_lcd_panel_io_handle_t panel_io = nullptr;\n"
+        "        esp_lcd_panel_handle_t panel = nullptr;\n"
+        "        // LCD screen control IO initialization\n"
+        "        ESP_LOGD(TAG, \"Install panel IO\");\n"
+        "        esp_lcd_panel_io_spi_config_t io_config = {};\n"
+        "        io_config.cs_gpio_num = DISPLAY_CS_PIN;\n"
+        "        io_config.dc_gpio_num = DISPLAY_DC_PIN;\n"
+        "        io_config.spi_mode = DISPLAY_SPI_MODE;\n"
+        "        io_config.pclk_hz = 40 * 1000 * 1000;\n"
+        "        io_config.trans_queue_depth = 10;\n"
+        "        io_config.lcd_cmd_bits = 8;\n"
+        "        io_config.lcd_param_bits = 8;\n"
+        "        ESP_ERROR_CHECK(esp_lcd_new_panel_io_spi(DISPLAY_SPI_HOST, &io_config, &panel_io));\n"
+        "\n"
+        "        // Initialize LCD driver chip\n"
+        "        ESP_LOGD(TAG, \"Install LCD driver\");\n"
+        "        esp_lcd_panel_dev_config_t panel_config = {};\n"
+        "        panel_config.reset_gpio_num = DISPLAY_RST_PIN;\n"
+        "        panel_config.rgb_ele_order = DISPLAY_RGB_ORDER;\n"
+        "        panel_config.bits_per_pixel = 16;\n"
+        "#if defined(LCD_TYPE_ILI9341_SERIAL)\n"
+        "        ESP_ERROR_CHECK(esp_lcd_new_panel_ili9341(panel_io, &panel_config, &panel));\n"
+        "#elif defined(LCD_TYPE_ILI9488_SERIAL)\n"
+        "        // https://github.com/atanisoft/esp_lcd_ili9488/blob/main/examples/lvgl/main/main.c#L67\n"
+        "        constexpr size_t LV_BUFFER_SIZE = DISPLAY_WIDTH * 25;\n"
+        "        ESP_ERROR_CHECK(esp_lcd_new_panel_ili9488(panel_io, &panel_config, LV_BUFFER_SIZE, &panel));\n"
+        "#elif defined(LCD_TYPE_GC9A01_SERIAL)\n"
+        "        ESP_ERROR_CHECK(esp_lcd_new_panel_gc9a01(panel_io, &panel_config, &panel));\n"
+        "        gc9a01_vendor_config_t gc9107_vendor_config = {\n"
+        "            .init_cmds = gc9107_lcd_init_cmds,\n"
+        "            .init_cmds_size = sizeof(gc9107_lcd_init_cmds) / sizeof(gc9a01_lcd_init_cmd_t),\n"
+        "        };        \n"
+        "#else\n"
+        "        ESP_ERROR_CHECK(esp_lcd_new_panel_st7789(panel_io, &panel_config, &panel));\n"
+        "#endif\n"
+        "        \n"
+        "        esp_lcd_panel_reset(panel);\n"
+        "\n"
         "        esp_lcd_panel_init(panel);\n"
-        "        esp_lcd_panel_invert_color(panel, DISPLAY_INVERT_COLOR);"
+        "        esp_lcd_panel_invert_color(panel, DISPLAY_INVERT_COLOR);\n"
+        "        esp_lcd_panel_swap_xy(panel, DISPLAY_SWAP_XY);\n"
+        "        esp_lcd_panel_mirror(panel, DISPLAY_MIRROR_X, DISPLAY_MIRROR_Y);\n"
+        "#ifdef  LCD_TYPE_GC9A01_SERIAL\n"
+        "        panel_config.vendor_config = &gc9107_vendor_config;\n"
+        "#endif\n"
+        "        display_ = new SpiLcdDisplay(panel_io, panel,\n"
+        "                                    DISPLAY_WIDTH, DISPLAY_HEIGHT, DISPLAY_OFFSET_X, DISPLAY_OFFSET_Y, DISPLAY_MIRROR_X, DISPLAY_MIRROR_Y, DISPLAY_SWAP_XY);\n"
+        "    }"
     )
-    new_panel_init = (
+    new_init_lcd = (
+        "    void InitializeLcdDisplay() {\n"
+        "        // Exact port of man-hinh-co2-cute ESPHome ST7735 polling SPI driver\n"
+        "        auto cfg_out = [](gpio_num_t pin, int level) {\n"
+        "            if (pin == GPIO_NUM_NC) return;\n"
+        "            gpio_config_t io_conf = {};\n"
+        "            io_conf.intr_type = GPIO_INTR_DISABLE;\n"
+        "            io_conf.mode = GPIO_MODE_OUTPUT;\n"
+        "            io_conf.pin_bit_mask = (1ULL << pin);\n"
+        "            gpio_config(&io_conf);\n"
+        "            gpio_set_drive_capability(pin, GPIO_DRIVE_CAP_2);\n"
+        "            gpio_set_level(pin, level);\n"
+        "        };\n"
+        "        cfg_out(DISPLAY_CS_PIN, 1);\n"
+        "        cfg_out(DISPLAY_DC_PIN, 1);\n"
+        "        cfg_out(DISPLAY_RST_PIN, 1);\n"
+        "\n"
+        "        spi_device_interface_config_t devcfg = {};\n"
+        "        devcfg.mode = DISPLAY_SPI_MODE;\n"
+        "        devcfg.clock_speed_hz = 10 * 1000 * 1000;\n"
+        "        devcfg.spics_io_num = -1;\n"
+        "        devcfg.flags = SPI_DEVICE_HALFDUPLEX | SPI_DEVICE_NO_DUMMY;\n"
+        "        devcfg.queue_size = 1;\n"
+        "        spi_device_handle_t spi_dev = nullptr;\n"
+        "        ESP_ERROR_CHECK(spi_bus_add_device(DISPLAY_SPI_HOST, &devcfg, &spi_dev));\n"
+        "\n"
+        "        auto* io = static_cast<St7735EsphomeIo*>(heap_caps_calloc(1, sizeof(St7735EsphomeIo), MALLOC_CAP_8BIT));\n"
+        "        io->spi = spi_dev;\n"
+        "        io->cs_pin = DISPLAY_CS_PIN;\n"
+        "        io->dc_pin = DISPLAY_DC_PIN;\n"
+        "        io->base.rx_param = st7735_io_rx_param;\n"
+        "        io->base.tx_param = st7735_io_tx_param;\n"
+        "        io->base.tx_color = st7735_io_tx_color;\n"
+        "        io->base.del = st7735_io_del;\n"
+        "        io->base.register_event_callbacks = st7735_io_register_cbs;\n"
+        "\n"
+        "        auto* p = static_cast<St7735EsphomePanel*>(heap_caps_calloc(1, sizeof(St7735EsphomePanel), MALLOC_CAP_8BIT));\n"
+        "        p->io = io;\n"
+        "        p->rst_pin = DISPLAY_RST_PIN;\n"
+        "        p->rot_buf = static_cast<uint16_t*>(heap_caps_malloc(160 * 12 * sizeof(uint16_t), MALLOC_CAP_DMA));\n"
+        "        p->base.reset = st7735_panel_reset;\n"
+        "        p->base.init = st7735_panel_init;\n"
+        "        p->base.del = st7735_panel_del;\n"
+        "        p->base.draw_bitmap = st7735_panel_draw_bitmap;\n"
+        "        p->base.mirror = st7735_panel_noop_mirror;\n"
+        "        p->base.swap_xy = st7735_panel_noop_swap;\n"
+        "        p->base.set_gap = st7735_panel_noop_gap;\n"
+        "        p->base.invert_color = st7735_panel_invert_color;\n"
+        "        p->base.disp_on_off = st7735_panel_disp_on_off;\n"
+        "        p->base.disp_sleep = st7735_panel_disp_sleep;\n"
+        "\n"
+        "        esp_lcd_panel_io_handle_t panel_io = &io->base;\n"
+        "        esp_lcd_panel_handle_t panel = &p->base;\n"
+        "        esp_lcd_panel_reset(panel);\n"
         "        esp_lcd_panel_init(panel);\n"
-        "        // Exact ST7735 init sequence verified on this 1.8\" 128x160 panel\n"
-        "        {\n"
-        "            auto tx = [&](uint8_t cmd, const uint8_t* data, size_t len) {\n"
-        "                ESP_ERROR_CHECK(esp_lcd_panel_io_tx_param(panel_io, cmd, data, len));\n"
-        "            };\n"
-        "            const uint8_t colmod[]  = {0x05};\n"
-        "            const uint8_t frmctr1[] = {0x01, 0x2C, 0x2D};\n"
-        "            const uint8_t frmctr2[] = {0x01, 0x2C, 0x2D};\n"
-        "            const uint8_t frmctr3[] = {0x01, 0x2C, 0x2D, 0x01, 0x2C, 0x2D};\n"
-        "            const uint8_t invctr[]  = {0x07};\n"
-        "            const uint8_t pwctr1[]  = {0xA2, 0x02, 0x84};\n"
-        "            const uint8_t pwctr2[]  = {0xC5};\n"
-        "            const uint8_t pwctr3[]  = {0x0A, 0x00};\n"
-        "            const uint8_t pwctr4[]  = {0x8A, 0x2A};\n"
-        "            const uint8_t pwctr5[]  = {0x8A, 0xEE};\n"
-        "            const uint8_t vmctr1[]  = {0x0E};\n"
-        "            const uint8_t gmctrp1[] = {0x02, 0x1C, 0x07, 0x12, 0x37, 0x32, 0x29, 0x2D,\n"
-        "                                       0x29, 0x25, 0x2B, 0x39, 0x00, 0x01, 0x03, 0x10};\n"
-        "            const uint8_t gmctrn1[] = {0x03, 0x1D, 0x07, 0x06, 0x2E, 0x2C, 0x29, 0x2D,\n"
-        "                                       0x2E, 0x2E, 0x37, 0x3F, 0x00, 0x00, 0x02, 0x10};\n"
-        "            tx(0x3A, colmod, sizeof(colmod));\n"
-        "            tx(0xB1, frmctr1, sizeof(frmctr1));\n"
-        "            tx(0xB2, frmctr2, sizeof(frmctr2));\n"
-        "            tx(0xB3, frmctr3, sizeof(frmctr3));\n"
-        "            tx(0xB4, invctr, sizeof(invctr));\n"
-        "            tx(0xC0, pwctr1, sizeof(pwctr1));\n"
-        "            tx(0xC1, pwctr2, sizeof(pwctr2));\n"
-        "            tx(0xC2, pwctr3, sizeof(pwctr3));\n"
-        "            tx(0xC3, pwctr4, sizeof(pwctr4));\n"
-        "            tx(0xC4, pwctr5, sizeof(pwctr5));\n"
-        "            tx(0xC5, vmctr1, sizeof(vmctr1));\n"
-        "            tx(0xE0, gmctrp1, sizeof(gmctrp1));\n"
-        "            tx(0xE1, gmctrn1, sizeof(gmctrn1));\n"
-        "            tx(0x13, nullptr, 0); // NORON\n"
-        "            vTaskDelay(pdMS_TO_TICKS(10));\n"
-        "        }\n"
-        "        esp_lcd_panel_invert_color(panel, DISPLAY_INVERT_COLOR);"
+        "        ESP_LOGI(TAG, \"ST7735 ESPHome polling driver initialized (160x128 SW 90-deg)\");\n"
+        "        display_ = new SpiLcdDisplay(panel_io, panel,\n"
+        "                                    DISPLAY_WIDTH, DISPLAY_HEIGHT, 0, 0, false, false, false);\n"
+        "    }"
     )
-    text = replace_exact(text, old_panel_init, new_panel_init, "compact_wifi_board_lcd.cc:st7735_init")
+    text = replace_exact(text, old_init_lcd, new_init_lcd, "compact_wifi_board_lcd.cc:InitializeLcdDisplay")
 
     old_btns = (
         "    void InitializeButtons() {\n"
@@ -2265,7 +2601,7 @@ def patch_lcd_display_cc(root: Path) -> None:
     )
     new_disp = (
         "        .buffer_size = static_cast<uint32_t>(width_ * 12),\n"
-        "        .double_buffer = true,\n"
+        "        .double_buffer = false,\n"
         "        .trans_size = 0,\n"
         "        .hres = static_cast<uint32_t>(width_),\n"
         "        .vres = static_cast<uint32_t>(height_),\n"
