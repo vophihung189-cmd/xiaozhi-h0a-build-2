@@ -142,6 +142,7 @@ struct St7735EsphomeIo {
     spi_device_handle_t spi;
     gpio_num_t cs_pin;
     gpio_num_t dc_pin;
+    uint8_t* dma_buf;
     esp_lcd_panel_io_color_trans_done_cb_t on_color_trans_done;
     void* user_ctx;
 };
@@ -150,17 +151,26 @@ struct St7735EsphomePanel {
     esp_lcd_panel_t base;
     St7735EsphomeIo* io;
     gpio_num_t rst_pin;
-    uint16_t* rot_buf;
+    uint16_t* fb;
 };
 
-static void st7735_spi_write(spi_device_handle_t spi, const uint8_t* data, size_t len) {
+static void st7735_spi_write(St7735EsphomeIo* io, const uint8_t* data, size_t len) {
     while (len > 0) {
-        size_t chunk = std::min<size_t>(len, 4092);
         spi_transaction_t t = {};
+        if (len <= 4) {
+            t.flags = SPI_TRANS_USE_TXDATA;
+            t.length = len * 8;
+            memcpy(t.tx_data, data, len);
+            ESP_ERROR_CHECK(spi_device_polling_start(io->spi, &t, portMAX_DELAY));
+            ESP_ERROR_CHECK(spi_device_polling_end(io->spi, portMAX_DELAY));
+            break;
+        }
+        size_t chunk = std::min<size_t>(len, 4092);
+        memcpy(io->dma_buf, data, chunk);
         t.length = chunk * 8;
-        t.tx_buffer = data;
-        ESP_ERROR_CHECK(spi_device_polling_start(spi, &t, portMAX_DELAY));
-        ESP_ERROR_CHECK(spi_device_polling_end(spi, portMAX_DELAY));
+        t.tx_buffer = io->dma_buf;
+        ESP_ERROR_CHECK(spi_device_polling_start(io->spi, &t, portMAX_DELAY));
+        ESP_ERROR_CHECK(spi_device_polling_end(io->spi, portMAX_DELAY));
         data += chunk;
         len -= chunk;
     }
@@ -169,7 +179,7 @@ static void st7735_spi_write(spi_device_handle_t spi, const uint8_t* data, size_
 static void st7735_cmd(St7735EsphomeIo* io, uint8_t cmd) {
     gpio_set_level(io->dc_pin, 0);
     gpio_set_level(io->cs_pin, 0);
-    st7735_spi_write(io->spi, &cmd, 1);
+    st7735_spi_write(io, &cmd, 1);
     gpio_set_level(io->cs_pin, 1);
     gpio_set_level(io->dc_pin, 1);
 }
@@ -178,7 +188,7 @@ static void st7735_data(St7735EsphomeIo* io, const uint8_t* data, size_t len) {
     if (!data || len == 0) return;
     gpio_set_level(io->dc_pin, 1);
     gpio_set_level(io->cs_pin, 0);
-    st7735_spi_write(io->spi, data, len);
+    st7735_spi_write(io, data, len);
     gpio_set_level(io->cs_pin, 1);
 }
 
@@ -235,6 +245,9 @@ static esp_err_t st7735_io_del(esp_lcd_panel_io_t* io_h) {
     if (io->spi) {
         spi_bus_remove_device(io->spi);
     }
+    if (io->dma_buf) {
+        heap_caps_free(io->dma_buf);
+    }
     heap_caps_free(io);
     return ESP_OK;
 }
@@ -276,8 +289,7 @@ static esp_err_t st7735_panel_init(esp_lcd_panel_t* panel_h) {
                                0x29, 0x25, 0x2B, 0x39, 0x00, 0x01, 0x03, 0x10};
     const uint8_t gmctrn1[] = {0x03, 0x1D, 0x07, 0x06, 0x2E, 0x2C, 0x29, 0x2D,
                                0x2E, 0x2E, 0x37, 0x3F, 0x00, 0x00, 0x02, 0x10};
-    const uint8_t madctl0[] = {0x00};
-    const uint8_t madctl8[] = {0x08}; // BGR, MV=0, MX=0, MY=0 (SW 90-deg rotation)
+    const uint8_t madctl_rgb[] = {0x00}; // RGB, MV=0, MX=0, MY=0 (SW 90-deg rotation)
 
     st7735_send_cmd(io, 0x3A, pixfmt, sizeof(pixfmt));
     st7735_send_cmd(io, 0xB1, frmctr1, sizeof(frmctr1));
@@ -292,12 +304,12 @@ static esp_err_t st7735_panel_init(esp_lcd_panel_t* panel_h) {
     st7735_send_cmd(io, 0xC5, vmctr1, sizeof(vmctr1));
     st7735_send_cmd(io, 0xE0, gmctrp1, sizeof(gmctrp1));
     st7735_send_cmd(io, 0xE1, gmctrn1, sizeof(gmctrn1));
-    st7735_send_cmd(io, 0x36, madctl0, sizeof(madctl0));
+    st7735_send_cmd(io, 0x36, madctl_rgb, sizeof(madctl_rgb));
     st7735_send_cmd(io, 0x13, nullptr, 0); // NORON
     vTaskDelay(pdMS_TO_TICKS(10));
     st7735_send_cmd(io, 0x29, nullptr, 0); // DISPON
     vTaskDelay(pdMS_TO_TICKS(10));
-    st7735_send_cmd(io, 0x36, madctl8, sizeof(madctl8));
+    st7735_send_cmd(io, 0x36, madctl_rgb, sizeof(madctl_rgb));
     st7735_send_cmd(io, 0x20, nullptr, 0); // INVOFF
 
     spi_device_release_bus(io->spi);
@@ -316,43 +328,32 @@ static esp_err_t st7735_panel_draw_bitmap(esp_lcd_panel_t* panel_h, int x_start,
     if (x_end > 160) x_end = 160;
     if (y_end > 128) y_end = 128;
 
-    if (x_start >= x_end || y_start >= y_end || orig_w <= 0 || !color_data) {
+    if (x_start >= x_end || y_start >= y_end || orig_w <= 0 || !color_data || !p->fb) {
         if (io->on_color_trans_done) {
             io->on_color_trans_done(&io->base, nullptr, io->user_ctx);
         }
         return ESP_OK;
     }
 
-    int lh = y_end - y_start;
-    int max_cols = std::max(1, 1920 / lh);
+    // Update native 128x160 PSRAM framebuffer with exact ESPHome rotation: 90 (px = 127 - ly, py = lx)
     const uint16_t* src = static_cast<const uint16_t*>(color_data);
-
-    ESP_ERROR_CHECK(spi_device_acquire_bus(io->spi, portMAX_DELAY));
-    for (int cx = x_start; cx < x_end; cx += max_cols) {
-        int cx_end = std::min(x_end, cx + max_cols);
-        int pw = lh;
-        int ph = cx_end - cx;
-        uint16_t px1 = static_cast<uint16_t>(128 - y_end);
-        uint16_t px2 = static_cast<uint16_t>(127 - y_start);
-        uint16_t py1 = static_cast<uint16_t>(cx);
-        uint16_t py2 = static_cast<uint16_t>(cx_end - 1);
-
-        // Software 90-deg rotation matching ESPHome man-hinh-co2-cute: px = 127 - ly, py = lx
-        for (int ry = 0; ry < ph; ++ry) {
-            int lx = cx + ry;
-            uint16_t* dst_row = p->rot_buf + ry * pw;
-            for (int rx = 0; rx < pw; ++rx) {
-                int ly = (y_end - 1) - rx;
-                dst_row[rx] = src[(ly - src_y0) * orig_w + (lx - src_x0)];
-            }
+    for (int ly = y_start; ly < y_end; ++ly) {
+        int px = 127 - ly;
+        const uint16_t* src_row = src + (ly - src_y0) * orig_w;
+        for (int lx = x_start; lx < x_end; ++lx) {
+            p->fb[lx * 128 + px] = src_row[lx - src_x0];
         }
-
-        const uint8_t caset[4] = {0, static_cast<uint8_t>(px1), 0, static_cast<uint8_t>(px2)};
-        const uint8_t paset[4] = {0, static_cast<uint8_t>(py1), 0, static_cast<uint8_t>(py2)};
-        st7735_send_cmd(io, 0x2A, caset, 4);
-        st7735_send_cmd(io, 0x2B, paset, 4);
-        st7735_send_cmd(io, 0x2C, reinterpret_cast<const uint8_t*>(p->rot_buf), static_cast<size_t>(pw * ph * 2));
     }
+
+    // Flush full-width native rows (0..127) matching man-hinh-co2-cute ILI9XXXDisplay::display_()
+    const uint8_t caset[4] = {0, 0, 0, 127};
+    const uint8_t paset[4] = {0, static_cast<uint8_t>(x_start), 0, static_cast<uint8_t>(x_end - 1)};
+    ESP_ERROR_CHECK(spi_device_acquire_bus(io->spi, portMAX_DELAY));
+    st7735_send_cmd(io, 0x2A, caset, 4);
+    st7735_send_cmd(io, 0x2B, paset, 4);
+    st7735_send_cmd(io, 0x2C,
+                    reinterpret_cast<const uint8_t*>(p->fb + x_start * 128),
+                    static_cast<size_t>((x_end - x_start) * 128 * 2));
     spi_device_release_bus(io->spi);
 
     if (io->on_color_trans_done) {
@@ -392,7 +393,7 @@ static esp_err_t st7735_panel_noop_gap(esp_lcd_panel_t*, int, int) { return ESP_
 
 static esp_err_t st7735_panel_del(esp_lcd_panel_t* panel_h) {
     auto* p = reinterpret_cast<St7735EsphomePanel*>(panel_h);
-    if (p->rot_buf) heap_caps_free(p->rot_buf);
+    if (p->fb) heap_caps_free(p->fb);
     heap_caps_free(p);
     return ESP_OK;
 }
@@ -475,7 +476,7 @@ class CompactWifiBoardLCD : public WifiBoard {"""
         "\n"
         "        spi_device_interface_config_t devcfg = {};\n"
         "        devcfg.mode = DISPLAY_SPI_MODE;\n"
-        "        devcfg.clock_speed_hz = 10 * 1000 * 1000;\n"
+        "        devcfg.clock_speed_hz = 8 * 1000 * 1000;\n"
         "        devcfg.spics_io_num = -1;\n"
         "        devcfg.flags = SPI_DEVICE_HALFDUPLEX | SPI_DEVICE_NO_DUMMY;\n"
         "        devcfg.queue_size = 1;\n"
@@ -486,6 +487,7 @@ class CompactWifiBoardLCD : public WifiBoard {"""
         "        io->spi = spi_dev;\n"
         "        io->cs_pin = DISPLAY_CS_PIN;\n"
         "        io->dc_pin = DISPLAY_DC_PIN;\n"
+        "        io->dma_buf = static_cast<uint8_t*>(heap_caps_malloc(4092, MALLOC_CAP_DMA));\n"
         "        io->base.rx_param = st7735_io_rx_param;\n"
         "        io->base.tx_param = st7735_io_tx_param;\n"
         "        io->base.tx_color = st7735_io_tx_color;\n"
@@ -495,7 +497,7 @@ class CompactWifiBoardLCD : public WifiBoard {"""
         "        auto* p = static_cast<St7735EsphomePanel*>(heap_caps_calloc(1, sizeof(St7735EsphomePanel), MALLOC_CAP_8BIT));\n"
         "        p->io = io;\n"
         "        p->rst_pin = DISPLAY_RST_PIN;\n"
-        "        p->rot_buf = static_cast<uint16_t*>(heap_caps_malloc(160 * 12 * sizeof(uint16_t), MALLOC_CAP_DMA));\n"
+        "        p->fb = static_cast<uint16_t*>(heap_caps_calloc(128 * 160, sizeof(uint16_t), MALLOC_CAP_SPIRAM));\n"
         "        p->base.reset = st7735_panel_reset;\n"
         "        p->base.init = st7735_panel_init;\n"
         "        p->base.del = st7735_panel_del;\n"
@@ -511,7 +513,7 @@ class CompactWifiBoardLCD : public WifiBoard {"""
         "        esp_lcd_panel_handle_t panel = &p->base;\n"
         "        esp_lcd_panel_reset(panel);\n"
         "        esp_lcd_panel_init(panel);\n"
-        "        ESP_LOGI(TAG, \"ST7735 ESPHome polling driver initialized (160x128 SW 90-deg)\");\n"
+        "        ESP_LOGI(TAG, \"ST7735 ESPHome full-FB polling driver initialized (160x128 RGB 8MHz)\");\n"
         "        display_ = new SpiLcdDisplay(panel_io, panel,\n"
         "                                    DISPLAY_WIDTH, DISPLAY_HEIGHT, 0, 0, false, false, false);\n"
         "    }"
@@ -627,6 +629,7 @@ def patch_board_config_json(root: Path) -> None:
                     "CONFIG_LV_FONT_MONTSERRAT_14=y",
                     "CONFIG_LV_FONT_MONTSERRAT_20=y",
                     "CONFIG_LV_FONT_MONTSERRAT_22=y",
+                    "CONFIG_LV_DRAW_BUF_STRIDE_ALIGN=1",
                     "CONFIG_BT_ENABLED=y",
                     "CONFIG_BT_NIMBLE_ENABLED=y",
                     "CONFIG_BT_BLUEDROID_ENABLED=n",
@@ -2600,7 +2603,7 @@ def patch_lcd_display_cc(root: Path) -> None:
         "            .buff_spiram = 1,"
     )
     new_disp = (
-        "        .buffer_size = static_cast<uint32_t>(width_ * 12),\n"
+        "        .buffer_size = static_cast<uint32_t>(width_ * height_),\n"
         "        .double_buffer = false,\n"
         "        .trans_size = 0,\n"
         "        .hres = static_cast<uint32_t>(width_),\n"
@@ -2613,8 +2616,8 @@ def patch_lcd_display_cc(root: Path) -> None:
         "        },\n"
         "        .color_format = LV_COLOR_FORMAT_RGB565,\n"
         "        .flags = {\n"
-        "            .buff_dma = 1,\n"
-        "            .buff_spiram = 0,"
+        "            .buff_dma = 0,\n"
+        "            .buff_spiram = 1,"
     )
     text = replace_exact(text, old_disp, new_disp, "lcd_display.cc:dma_buffer")
     path.write_text(text, encoding="utf-8")
