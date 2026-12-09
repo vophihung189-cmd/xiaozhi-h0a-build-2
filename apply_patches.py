@@ -2,8 +2,8 @@
 """
 Apply custom patches to TienHuyIoT/xiaozhi-esp32_vietnam (develop_vn branch)
 for YD-ESP32-S3 (N16R8) + Google Home Mini H0A + 1.8" TFT ST7735 160x128 (bread-compact-wifi-lcd):
-1. Configure bread-compact-wifi-lcd pins (SPI: GPIO 8/9/10/11/12/13, Mic Switch: GPIO 47, Vol: GPIO 39/40).
-2. Configure ST7735 160x128 landscape BGR at 20MHz, disable virtual LampController.
+1. Configure bread-compact-wifi-lcd pins (SPI2_HOST IOMUX: GPIO 8/9/10/11/12/13, Mic Switch: GPIO 47, Vol: GPIO 39/40).
+2. Configure ST7735 160x128 landscape BGR at 10MHz with full ST7735 init sequence, disable virtual LampController.
 3. Keep 10s post-answer follow-up listening + silent idle timeout.
 4. Replace Weather Idle UI with 2-in-1 CO2 Cute (Mochi-Cat) + Temp/Hum/Clock + Bambu A1 Mini
    fetching from local HAOS add-on (http://192.168.1.29:8109/api/screen_status) + smart PC backlight.
@@ -54,7 +54,7 @@ def patch_board_config_h(root: Path) -> None:
         "#define VOLUME_UP_BUTTON_GPIO   GPIO_NUM_40\n"
         "#define VOLUME_DOWN_BUTTON_GPIO GPIO_NUM_39\n"
         "\n"
-        "#define DISPLAY_SPI_HOST      SPI3_HOST\n"
+        "#define DISPLAY_SPI_HOST      SPI2_HOST\n"
         "#define DISPLAY_BACKLIGHT_PIN GPIO_NUM_13\n"
         "#define DISPLAY_MOSI_PIN      GPIO_NUM_11\n"
         "#define DISPLAY_MISO_PIN      GPIO_NUM_NC\n"
@@ -120,13 +120,67 @@ def patch_compact_wifi_board_lcd(root: Path) -> None:
     )
     text = replace_exact(text, old_members, new_members, "compact_wifi_board_lcd.cc:members")
 
+    old_inc = "#include <driver/spi_common.h>"
+    new_inc = (
+        "#include <driver/spi_common.h>\n"
+        "#include <freertos/FreeRTOS.h>\n"
+        "#include <freertos/task.h>"
+    )
+    text = replace_exact(text, old_inc, new_inc, "compact_wifi_board_lcd.cc:freertos_inc")
+
     old_pclk = "        io_config.pclk_hz = 40 * 1000 * 1000;"
-    new_pclk = "        io_config.pclk_hz = 20 * 1000 * 1000;"
+    new_pclk = "        io_config.pclk_hz = 10 * 1000 * 1000;"
     text = replace_exact(text, old_pclk, new_pclk, "compact_wifi_board_lcd.cc:pclk")
 
     old_tx = "        buscfg.max_transfer_sz = DISPLAY_WIDTH * DISPLAY_HEIGHT * sizeof(uint16_t);"
-    new_tx = "        buscfg.max_transfer_sz = DISPLAY_WIDTH * 20 * sizeof(uint16_t);"
+    new_tx = "        buscfg.max_transfer_sz = DISPLAY_WIDTH * 40 * sizeof(uint16_t);"
     text = replace_exact(text, old_tx, new_tx, "compact_wifi_board_lcd.cc:max_transfer_sz")
+
+    old_panel_init = (
+        "        esp_lcd_panel_init(panel);\n"
+        "        esp_lcd_panel_invert_color(panel, DISPLAY_INVERT_COLOR);"
+    )
+    new_panel_init = (
+        "        esp_lcd_panel_init(panel);\n"
+        "        // Exact ST7735 init sequence verified on this 1.8\" 128x160 panel\n"
+        "        {\n"
+        "            auto tx = [&](uint8_t cmd, const uint8_t* data, size_t len) {\n"
+        "                ESP_ERROR_CHECK(esp_lcd_panel_io_tx_param(panel_io, cmd, data, len));\n"
+        "            };\n"
+        "            const uint8_t colmod[]  = {0x05};\n"
+        "            const uint8_t frmctr1[] = {0x01, 0x2C, 0x2D};\n"
+        "            const uint8_t frmctr2[] = {0x01, 0x2C, 0x2D};\n"
+        "            const uint8_t frmctr3[] = {0x01, 0x2C, 0x2D, 0x01, 0x2C, 0x2D};\n"
+        "            const uint8_t invctr[]  = {0x07};\n"
+        "            const uint8_t pwctr1[]  = {0xA2, 0x02, 0x84};\n"
+        "            const uint8_t pwctr2[]  = {0xC5};\n"
+        "            const uint8_t pwctr3[]  = {0x0A, 0x00};\n"
+        "            const uint8_t pwctr4[]  = {0x8A, 0x2A};\n"
+        "            const uint8_t pwctr5[]  = {0x8A, 0xEE};\n"
+        "            const uint8_t vmctr1[]  = {0x0E};\n"
+        "            const uint8_t gmctrp1[] = {0x02, 0x1C, 0x07, 0x12, 0x37, 0x32, 0x29, 0x2D,\n"
+        "                                       0x29, 0x25, 0x2B, 0x39, 0x00, 0x01, 0x03, 0x10};\n"
+        "            const uint8_t gmctrn1[] = {0x03, 0x1D, 0x07, 0x06, 0x2E, 0x2C, 0x29, 0x2D,\n"
+        "                                       0x2E, 0x2E, 0x37, 0x3F, 0x00, 0x00, 0x02, 0x10};\n"
+        "            tx(0x3A, colmod, sizeof(colmod));\n"
+        "            tx(0xB1, frmctr1, sizeof(frmctr1));\n"
+        "            tx(0xB2, frmctr2, sizeof(frmctr2));\n"
+        "            tx(0xB3, frmctr3, sizeof(frmctr3));\n"
+        "            tx(0xB4, invctr, sizeof(invctr));\n"
+        "            tx(0xC0, pwctr1, sizeof(pwctr1));\n"
+        "            tx(0xC1, pwctr2, sizeof(pwctr2));\n"
+        "            tx(0xC2, pwctr3, sizeof(pwctr3));\n"
+        "            tx(0xC3, pwctr4, sizeof(pwctr4));\n"
+        "            tx(0xC4, pwctr5, sizeof(pwctr5));\n"
+        "            tx(0xC5, vmctr1, sizeof(vmctr1));\n"
+        "            tx(0xE0, gmctrp1, sizeof(gmctrp1));\n"
+        "            tx(0xE1, gmctrn1, sizeof(gmctrn1));\n"
+        "            tx(0x13, nullptr, 0); // NORON\n"
+        "            vTaskDelay(pdMS_TO_TICKS(10));\n"
+        "        }\n"
+        "        esp_lcd_panel_invert_color(panel, DISPLAY_INVERT_COLOR);"
+    )
+    text = replace_exact(text, old_panel_init, new_panel_init, "compact_wifi_board_lcd.cc:st7735_init")
 
     old_btns = (
         "    void InitializeButtons() {\n"
@@ -704,11 +758,22 @@ private:
     lv_obj_t* lbl_a1_bed_ = nullptr;
     lv_obj_t* lbl_a1_co2_ = nullptr;
 
-    // Cached mood/state for timer animation
+    // Cached mood/state for timer animation & differential redraws
     int cur_mood_ = 0;
     bool cur_a1_active_ = false;
     bool cur_a1_paused_ = false;
     float cur_a1_prog_ = 0.0f;
+    int last_view_mode_ = -1;
+    uint32_t last_accent_ = 0;
+    uint32_t last_mood_col_ = 0;
+    int last_wifi_ok_ = -1;
+    int32_t last_co2_bar_ = -1;
+    int32_t last_a1_bar_ = -1;
+    uint32_t last_noz_col_ = 0;
+    uint32_t last_bed_col_ = 0;
+    uint32_t last_a1_co2_col_ = 0;
+    uint32_t last_temp_col_ = 0;
+    uint32_t last_hum_col_ = 0;
 };
 
 #endif // WEATHER_UI_H
@@ -721,6 +786,7 @@ private:
 #include "wifi_station.h"
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 
 LV_FONT_DECLARE(lv_font_montserrat_10);
 LV_FONT_DECLARE(lv_font_montserrat_12);
@@ -779,6 +845,13 @@ lv_obj_t* MakeRect(lv_obj_t* parent, int x, int y, int w, int h, uint32_t bg, in
     lv_obj_set_scrollbar_mode(r, LV_SCROLLBAR_MODE_OFF);
     lv_obj_remove_flag(r, LV_OBJ_FLAG_SCROLLABLE);
     return r;
+}
+void SetLabelIfChanged(lv_obj_t* lbl, const char* txt) {
+    if (!lbl || !txt) return;
+    const char* cur = lv_label_get_text(lbl);
+    if (!cur || strcmp(cur, txt) != 0) {
+        lv_label_set_text(lbl, txt);
+    }
 }
 } // namespace
 
@@ -1089,14 +1162,19 @@ void WeatherUI::OnAnimTick() {
 void WeatherUI::ShowIdleCard(const IdleCardInfo& info) {
     if (!container_) return;
 
-    lv_obj_remove_flag(container_, LV_OBJ_FLAG_HIDDEN);
+    if (lv_obj_has_flag(container_, LV_OBJ_FLAG_HIDDEN)) {
+        lv_obj_remove_flag(container_, LV_OBJ_FLAG_HIDDEN);
+    }
     if (anim_timer_) lv_timer_resume(anim_timer_);
 
     cur_a1_active_ = info.a1_active;
 
     if (info.a1_active) {
-        lv_obj_add_flag(view_co2_, LV_OBJ_FLAG_HIDDEN);
-        lv_obj_remove_flag(view_a1_, LV_OBJ_FLAG_HIDDEN);
+        if (last_view_mode_ != 1) {
+            lv_obj_add_flag(view_co2_, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_remove_flag(view_a1_, LV_OBJ_FLAG_HIDDEN);
+            last_view_mode_ = 1;
+        }
 
         bool is_pause = (info.a1_status == "pause");
         bool is_prep  = (info.a1_status == "prepare" || info.a1_status == "slicing");
@@ -1106,24 +1184,28 @@ void WeatherUI::ShowIdleCard(const IdleCardInfo& info) {
         uint32_t accent = is_pause ? COL_STUFFY : (is_prep ? COL_OK : COL_BAMBU);
         const char* st_txt = is_pause ? "TẠM DỪNG" : (is_prep ? "CHUẨN BỊ" : "ĐANG IN");
 
-        lv_obj_set_style_border_color(a1_top_card_, lv_color_hex(accent), 0);
-        lv_obj_set_style_bg_color(a1_badge_, lv_color_hex(accent), 0);
-        lv_obj_set_style_border_color(a1_anim_card_, lv_color_hex(accent), 0);
-        lv_obj_set_style_text_color(lbl_a1_status_, lv_color_hex(accent), 0);
-        lv_obj_set_style_text_color(lbl_a1_prog_, lv_color_hex(accent), 0);
-        lv_obj_set_style_bg_color(bar_a1_, lv_color_hex(accent), LV_PART_INDICATOR);
-
-        const char* cur_t = lv_label_get_text(lbl_a1_task_);
-        std::string next_t = info.a1_task.empty() ? "Bambu Lab A1 Mini" : info.a1_task;
-        if (!cur_t || next_t != cur_t) {
-            lv_label_set_text(lbl_a1_task_, next_t.c_str());
+        if (accent != last_accent_) {
+            last_accent_ = accent;
+            lv_obj_set_style_border_color(a1_top_card_, lv_color_hex(accent), 0);
+            lv_obj_set_style_bg_color(a1_badge_, lv_color_hex(accent), 0);
+            lv_obj_set_style_border_color(a1_anim_card_, lv_color_hex(accent), 0);
+            lv_obj_set_style_text_color(lbl_a1_status_, lv_color_hex(accent), 0);
+            lv_obj_set_style_text_color(lbl_a1_prog_, lv_color_hex(accent), 0);
+            lv_obj_set_style_bg_color(bar_a1_, lv_color_hex(accent), LV_PART_INDICATOR);
         }
-        lv_label_set_text(lbl_a1_status_, st_txt);
+
+        std::string next_t = info.a1_task.empty() ? "Bambu Lab A1 Mini" : info.a1_task;
+        SetLabelIfChanged(lbl_a1_task_, next_t.c_str());
+        SetLabelIfChanged(lbl_a1_status_, st_txt);
 
         char buf[24];
         snprintf(buf, sizeof(buf), "%.0f%%", info.a1_prog);
-        lv_label_set_text(lbl_a1_prog_, buf);
-        lv_bar_set_value(bar_a1_, (int32_t)lroundf(info.a1_prog), LV_ANIM_OFF);
+        SetLabelIfChanged(lbl_a1_prog_, buf);
+        int32_t prog_val = (int32_t)lroundf(info.a1_prog);
+        if (prog_val != last_a1_bar_) {
+            last_a1_bar_ = prog_val;
+            lv_bar_set_value(bar_a1_, prog_val, LV_ANIM_OFF);
+        }
 
         if (info.a1_rem_min >= 60) {
             snprintf(buf, sizeof(buf), "%dh%02dm", info.a1_rem_min / 60, info.a1_rem_min % 60);
@@ -1132,53 +1214,69 @@ void WeatherUI::ShowIdleCard(const IdleCardInfo& info) {
         } else {
             snprintf(buf, sizeof(buf), "--m");
         }
-        lv_label_set_text(lbl_a1_rem_, buf);
+        SetLabelIfChanged(lbl_a1_rem_, buf);
 
         if (info.a1_tot_l > 0) {
             snprintf(buf, sizeof(buf), "%d/%d", info.a1_cur_l, info.a1_tot_l);
         } else {
             snprintf(buf, sizeof(buf), "-/-");
         }
-        lv_label_set_text(lbl_a1_layer_, buf);
+        SetLabelIfChanged(lbl_a1_layer_, buf);
 
+        uint32_t nc = COL_TEXT_DIM;
         if (info.has_a1_noz) {
             snprintf(buf, sizeof(buf), "%.0f°", info.a1_noz);
-            uint32_t nc = (info.a1_noz >= 150.0f) ? COL_BAD : ((info.a1_noz >= 50.0f) ? COL_TEMP : COL_TEXT_MAIN);
-            lv_obj_set_style_text_color(lbl_a1_noz_, lv_color_hex(nc), 0);
+            nc = (info.a1_noz >= 150.0f) ? COL_BAD : ((info.a1_noz >= 50.0f) ? COL_TEMP : COL_TEXT_MAIN);
         } else {
             snprintf(buf, sizeof(buf), "--");
-            lv_obj_set_style_text_color(lbl_a1_noz_, lv_color_hex(COL_TEXT_DIM), 0);
         }
-        lv_label_set_text(lbl_a1_noz_, buf);
+        if (nc != last_noz_col_) {
+            last_noz_col_ = nc;
+            lv_obj_set_style_text_color(lbl_a1_noz_, lv_color_hex(nc), 0);
+        }
+        SetLabelIfChanged(lbl_a1_noz_, buf);
 
+        uint32_t bc = COL_TEXT_DIM;
         if (info.has_a1_bed) {
             snprintf(buf, sizeof(buf), "%.0f°", info.a1_bed);
-            lv_obj_set_style_text_color(lbl_a1_bed_, lv_color_hex((info.a1_bed >= 50.0f) ? COL_OK : COL_TEXT_MAIN), 0);
+            bc = (info.a1_bed >= 50.0f) ? COL_OK : COL_TEXT_MAIN;
         } else {
             snprintf(buf, sizeof(buf), "--");
-            lv_obj_set_style_text_color(lbl_a1_bed_, lv_color_hex(COL_TEXT_DIM), 0);
         }
-        lv_label_set_text(lbl_a1_bed_, buf);
+        if (bc != last_bed_col_) {
+            last_bed_col_ = bc;
+            lv_obj_set_style_text_color(lbl_a1_bed_, lv_color_hex(bc), 0);
+        }
+        SetLabelIfChanged(lbl_a1_bed_, buf);
 
+        uint32_t cc = COL_TEXT_DIM;
         if (info.has_co2) {
             snprintf(buf, sizeof(buf), "%.0f", info.co2);
-            uint32_t cc = (info.co2 < 800.0f) ? COL_FRESH : ((info.co2 < 1200.0f) ? COL_OK : ((info.co2 < 1800.0f) ? COL_STUFFY : COL_BAD));
-            lv_obj_set_style_text_color(lbl_a1_co2_, lv_color_hex(cc), 0);
+            cc = (info.co2 < 800.0f) ? COL_FRESH : ((info.co2 < 1200.0f) ? COL_OK : ((info.co2 < 1800.0f) ? COL_STUFFY : COL_BAD));
         } else {
             snprintf(buf, sizeof(buf), "---");
-            lv_obj_set_style_text_color(lbl_a1_co2_, lv_color_hex(COL_TEXT_DIM), 0);
         }
-        lv_label_set_text(lbl_a1_co2_, buf);
+        if (cc != last_a1_co2_col_) {
+            last_a1_co2_col_ = cc;
+            lv_obj_set_style_text_color(lbl_a1_co2_, lv_color_hex(cc), 0);
+        }
+        SetLabelIfChanged(lbl_a1_co2_, buf);
         return;
     }
 
     // Show CO2 Mochi-Cat View
-    lv_obj_add_flag(view_a1_, LV_OBJ_FLAG_HIDDEN);
-    lv_obj_remove_flag(view_co2_, LV_OBJ_FLAG_HIDDEN);
+    if (last_view_mode_ != 0) {
+        lv_obj_add_flag(view_a1_, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_remove_flag(view_co2_, LV_OBJ_FLAG_HIDDEN);
+        last_view_mode_ = 0;
+    }
 
-    bool wifi_ok = WifiStation::GetInstance().IsConnected();
-    lv_obj_set_style_bg_color(wifi_dot_, lv_color_hex(wifi_ok ? COL_FRESH : COL_WAIT), 0);
-    lv_label_set_text(lbl_time_, info.time_str.empty() ? "--:--" : info.time_str.c_str());
+    int wifi_ok = WifiStation::GetInstance().IsConnected() ? 1 : 0;
+    if (wifi_ok != last_wifi_ok_) {
+        last_wifi_ok_ = wifi_ok;
+        lv_obj_set_style_bg_color(wifi_dot_, lv_color_hex(wifi_ok ? COL_FRESH : COL_WAIT), 0);
+    }
+    SetLabelIfChanged(lbl_time_, info.time_str.empty() ? "--:--" : info.time_str.c_str());
 
     int mood = 0;
     uint32_t mood_col = COL_WAIT;
@@ -1208,53 +1306,69 @@ void WeatherUI::ShowIdleCard(const IdleCardInfo& info) {
         mood_col = COL_BAD;
         mood_txt = "MỞ CỬA!";
     }
+    bool mood_changed = (mood != cur_mood_);
     cur_mood_ = mood;
 
-    lv_obj_set_style_border_color(co2_left_card_, lv_color_hex(mood_col), 0);
-    lv_obj_set_style_bg_color(mood_pill_, lv_color_hex(mood_col), 0);
-    lv_label_set_text(lbl_mood_, mood_txt);
+    if (mood_col != last_mood_col_) {
+        last_mood_col_ = mood_col;
+        lv_obj_set_style_border_color(co2_left_card_, lv_color_hex(mood_col), 0);
+        lv_obj_set_style_bg_color(mood_pill_, lv_color_hex(mood_col), 0);
+        lv_obj_set_style_text_color(lbl_co2_val_, lv_color_hex(mood_col), 0);
+        lv_obj_set_style_bg_color(bar_co2_, lv_color_hex(mood_col), LV_PART_INDICATOR);
+    }
+    SetLabelIfChanged(lbl_mood_, mood_txt);
 
-    if (mood == 4) {
-        lv_obj_remove_flag(mask_, LV_OBJ_FLAG_HIDDEN);
-        lv_obj_add_flag(mouth_, LV_OBJ_FLAG_HIDDEN);
-    } else {
-        lv_obj_add_flag(mask_, LV_OBJ_FLAG_HIDDEN);
-        lv_obj_remove_flag(mouth_, LV_OBJ_FLAG_HIDDEN);
+    if (mood_changed) {
+        if (mood == 4) {
+            lv_obj_remove_flag(mask_, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_add_flag(mouth_, LV_OBJ_FLAG_HIDDEN);
+        } else {
+            lv_obj_add_flag(mask_, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_remove_flag(mouth_, LV_OBJ_FLAG_HIDDEN);
+        }
     }
 
     char buf[24];
+    int32_t bar_val = 400;
     if (info.has_co2) {
         snprintf(buf, sizeof(buf), "%.0f", info.co2);
-        lv_label_set_text(lbl_co2_val_, buf);
-        int32_t clamped = (int32_t)lroundf(info.co2);
-        if (clamped < 480) clamped = 480;
-        if (clamped > 2200) clamped = 2200;
-        lv_bar_set_value(bar_co2_, clamped, LV_ANIM_OFF);
+        bar_val = (int32_t)lroundf(info.co2);
+        if (bar_val < 480) bar_val = 480;
+        if (bar_val > 2200) bar_val = 2200;
     } else {
-        lv_label_set_text(lbl_co2_val_, "---");
-        lv_bar_set_value(bar_co2_, 400, LV_ANIM_OFF);
+        snprintf(buf, sizeof(buf), "---");
     }
-    lv_obj_set_style_text_color(lbl_co2_val_, lv_color_hex(mood_col), 0);
-    lv_obj_set_style_bg_color(bar_co2_, lv_color_hex(mood_col), LV_PART_INDICATOR);
+    SetLabelIfChanged(lbl_co2_val_, buf);
+    if (bar_val != last_co2_bar_) {
+        last_co2_bar_ = bar_val;
+        lv_bar_set_value(bar_co2_, bar_val, LV_ANIM_OFF);
+    }
 
+    uint32_t tc = COL_TEXT_DIM;
     if (info.has_temp) {
         snprintf(buf, sizeof(buf), "%.1f°", info.ha_temp);
-        uint32_t tc = (info.ha_temp < 22.0f) ? COL_COOL : ((info.ha_temp > 30.0f) ? COL_BAD : COL_TEMP);
-        lv_obj_set_style_text_color(lbl_temp_val_, lv_color_hex(tc), 0);
+        tc = (info.ha_temp < 22.0f) ? COL_COOL : ((info.ha_temp > 30.0f) ? COL_BAD : COL_TEMP);
     } else {
         snprintf(buf, sizeof(buf), "--.-");
-        lv_obj_set_style_text_color(lbl_temp_val_, lv_color_hex(COL_TEXT_DIM), 0);
     }
-    lv_label_set_text(lbl_temp_val_, buf);
+    if (tc != last_temp_col_) {
+        last_temp_col_ = tc;
+        lv_obj_set_style_text_color(lbl_temp_val_, lv_color_hex(tc), 0);
+    }
+    SetLabelIfChanged(lbl_temp_val_, buf);
 
+    uint32_t hc = COL_TEXT_DIM;
     if (info.has_hum) {
         snprintf(buf, sizeof(buf), "%.0f%%", info.ha_hum);
-        lv_obj_set_style_text_color(lbl_hum_val_, lv_color_hex(COL_HUM), 0);
+        hc = COL_HUM;
     } else {
         snprintf(buf, sizeof(buf), "--%%");
-        lv_obj_set_style_text_color(lbl_hum_val_, lv_color_hex(COL_TEXT_DIM), 0);
     }
-    lv_label_set_text(lbl_hum_val_, buf);
+    if (hc != last_hum_col_) {
+        last_hum_col_ = hc;
+        lv_obj_set_style_text_color(lbl_hum_val_, lv_color_hex(hc), 0);
+    }
+    SetLabelIfChanged(lbl_hum_val_, buf);
 }
 
 void WeatherUI::HideIdleCard() {
@@ -2150,8 +2264,8 @@ def patch_lcd_display_cc(root: Path) -> None:
         "            .buff_spiram = 1,"
     )
     new_disp = (
-        "        .buffer_size = static_cast<uint32_t>(width_ * 20),\n"
-        "        .double_buffer = false,\n"
+        "        .buffer_size = static_cast<uint32_t>(width_ * 12),\n"
+        "        .double_buffer = true,\n"
         "        .trans_size = 0,\n"
         "        .hres = static_cast<uint32_t>(width_),\n"
         "        .vres = static_cast<uint32_t>(height_),\n"
