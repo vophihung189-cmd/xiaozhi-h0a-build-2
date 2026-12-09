@@ -1548,6 +1548,9 @@ def install_cuktech_ble(root: Path, cuktech_root: Path) -> None:
         "#define USE_NUMBER\n"
         "#define USE_SELECT\n"
         "#define USE_TEXT_SENSOR\n"
+        "#include <freertos/FreeRTOS.h>\n"
+        "#include <freertos/queue.h>\n"
+        "#include <freertos/semphr.h>\n"
     )
     cpp_text = replace_exact(cpp_text, "#ifdef USE_ESP32\n", cpp_defines + "#ifdef USE_ESP32\n", "cuktech_ble.cpp:defines")
     cpp_path.write_text(cpp_text, encoding="utf-8")
@@ -1571,6 +1574,10 @@ def install_cuktech_ble(root: Path, cuktech_root: Path) -> None:
         ),
         "esphome/core/application.h": (
             "#pragma once\n"
+            "#include <freertos/FreeRTOS.h>\n"
+            "#include <freertos/task.h>\n"
+            "#include <freertos/queue.h>\n"
+            "#include <freertos/semphr.h>\n"
             "namespace esphome {\n"
             "struct AppShim {\n"
             "    void feed_wdt() {}\n"
