@@ -13,6 +13,7 @@ for YD-ESP32-S3 (N16R8) + Google Home Mini H0A + 1.8" TFT ST7735 160x128 (bread-
 from __future__ import annotations
 
 import json
+import shutil
 import sys
 from pathlib import Path
 
@@ -232,6 +233,22 @@ def patch_board_config_json(root: Path) -> None:
                     "CONFIG_LV_FONT_MONTSERRAT_14=y",
                     "CONFIG_LV_FONT_MONTSERRAT_20=y",
                     "CONFIG_LV_FONT_MONTSERRAT_22=y",
+                    "CONFIG_BT_ENABLED=y",
+                    "CONFIG_BT_NIMBLE_ENABLED=y",
+                    "CONFIG_BT_BLUEDROID_ENABLED=n",
+                    "CONFIG_BT_CONTROLLER_ENABLED=y",
+                    "CONFIG_BT_NIMBLE_MAX_CONNECTIONS=1",
+                    "CONFIG_BT_NIMBLE_ROLE_PERIPHERAL=y",
+                    "CONFIG_BT_NIMBLE_ROLE_BROADCASTER=y",
+                    "CONFIG_BT_NIMBLE_ROLE_CENTRAL=y",
+                    "CONFIG_BT_NIMBLE_ROLE_OBSERVER=y",
+                    "CONFIG_BT_NIMBLE_SM_LEGACY=n",
+                    "CONFIG_BT_NIMBLE_SM_SC=y",
+                    "CONFIG_BT_NIMBLE_NVS_PERSIST=y",
+                    "CONFIG_BT_NIMBLE_ATT_PREFERRED_MTU=247",
+                    "CONFIG_BT_NIMBLE_MEM_ALLOC_MODE_EXTERNAL=y",
+                    "CONFIG_BT_NIMBLE_HOST_TASK_STACK_SIZE=5120",
+                    "CONFIG_MBEDTLS_CCM_C=y",
                 ],
             }
         ],
@@ -243,6 +260,23 @@ def patch_board_config_json(root: Path) -> None:
 def patch_main_cmakelists(root: Path) -> None:
     path = root / "main" / "CMakeLists.txt"
     text = path.read_text(encoding="utf-8")
+
+    old_sources = (
+        '            "features/weather/weather_service.cc"\n'
+        '            "features/weather/weather_ui.cc"'
+    )
+    new_sources = (
+        '            "features/weather/weather_service.cc"\n'
+        '            "features/weather/weather_ui.cc"\n'
+        '            "features/cuktech/cuktech_ble.cpp"\n'
+        '            "features/cuktech/usbids_helper.c"\n'
+        '            "features/cuktech/cuktech_bridge.cc"'
+    )
+    text = replace_exact(text, old_sources, new_sources, "main/CMakeLists.txt:cuktech_sources")
+
+    old_inc = 'set(INCLUDE_DIRS "." "display" "display/lvgl_display" "display/lvgl_display/jpg" "audio" "protocols" "features/music" "features/video" "features/mp4" "features/weather" "features/spectrum" "features/QRCode")'
+    new_inc = 'set(INCLUDE_DIRS "." "display" "display/lvgl_display" "display/lvgl_display/jpg" "audio" "protocols" "features/music" "features/video" "features/mp4" "features/weather" "features/spectrum" "features/QRCode" "features/cuktech")'
+    text = replace_exact(text, old_inc, new_inc, "main/CMakeLists.txt:cuktech_include")
 
     old_cmake = (
         "elseif(CONFIG_BOARD_TYPE_BREAD_COMPACT_WIFI_LCD)\n"
@@ -1233,6 +1267,29 @@ def patch_application_cc(root: Path) -> None:
     path = root / "main" / "application.cc"
     text = path.read_text(encoding="utf-8")
 
+    # 0. Include cuktech_bridge.h and start CuktechBridge
+    old_inc = '#include "features/QRCode/qrcode_display.h"'
+    new_inc = (
+        '#include "features/QRCode/qrcode_display.h"\n'
+        '#include "features/cuktech/cuktech_bridge.h"'
+    )
+    text = replace_exact(text, old_inc, new_inc, "application.cc:include_cuktech")
+
+    old_start_idle = (
+        "#ifdef CONFIG_WEATHER_IDLE_DISPLAY_ENABLE\n"
+        "    // Start the independent weather idle display task after network is ready\n"
+        "    StartWeatherIdleTask();\n"
+        "#endif"
+    )
+    new_start_idle = (
+        "#ifdef CONFIG_WEATHER_IDLE_DISPLAY_ENABLE\n"
+        "    // Start the independent weather idle display task after network is ready\n"
+        "    StartWeatherIdleTask();\n"
+        "#endif\n"
+        "    CuktechBridge::GetInstance().Start();"
+    )
+    text = replace_exact(text, old_start_idle, new_start_idle, "application.cc:start_cuktech")
+
     # 1. Reset 10s silence timer whenever voice activity is detected while listening.
     old_vad = (
         "        if (bits & MAIN_EVENT_VAD_CHANGE) {\n"
@@ -1443,9 +1500,585 @@ def patch_application_cc(root: Path) -> None:
     print(f"[OK] Patched {path}")
 
 
+def install_cuktech_ble(root: Path, cuktech_root: Path) -> None:
+    comp_dir = cuktech_root / "components" / "cuktech_ble"
+    if not comp_dir.is_dir():
+        raise RuntimeError(f"cuktech_ble component dir not found: {comp_dir}")
+
+    dst_dir = root / "main" / "features" / "cuktech"
+    dst_dir.mkdir(parents=True, exist_ok=True)
+
+    files = [
+        "cuktech_ble.h",
+        "cuktech_ble.cpp",
+        "miot_auth.h",
+        "miot_protocol.h",
+        "miot_protocol_shared.h",
+        "queue_msg.h",
+        "usbids.h",
+        "usbids_helper.c",
+    ]
+    for fname in files:
+        shutil.copy2(comp_dir / fname, dst_dir / fname)
+
+    # Enable ESPHome feature macros in cuktech_ble.h
+    hdr_path = dst_dir / "cuktech_ble.h"
+    hdr_text = hdr_path.read_text(encoding="utf-8")
+    defines = (
+        "#pragma once\n"
+        "#define USE_ESP32\n"
+        "#define USE_SENSOR\n"
+        "#define USE_BINARY_SENSOR\n"
+        "#define USE_SWITCH\n"
+        "#define USE_NUMBER\n"
+        "#define USE_SELECT\n"
+        "#define USE_TEXT_SENSOR\n"
+    )
+    hdr_text = replace_exact(hdr_text, "#pragma once\n", defines, "cuktech_ble.h:defines")
+    hdr_path.write_text(hdr_text, encoding="utf-8")
+
+    # Minimal ESPHome C++ shims
+    shims: dict[str, str] = {
+        "esphome/core/log.h": (
+            "#pragma once\n"
+            "#include <esp_log.h>\n"
+            "#ifndef ESP_LOGCONFIG\n"
+            "#define ESP_LOGCONFIG(tag, ...) ESP_LOGI(tag, __VA_ARGS__)\n"
+            "#endif\n"
+        ),
+        "esphome/core/helpers.h": (
+            "#pragma once\n"
+            "#include <cmath>\n"
+            "#include <cstdint>\n"
+            "#include <cstring>\n"
+            "#include <string>\n"
+            "#include <vector>\n"
+        ),
+        "esphome/core/application.h": (
+            "#pragma once\n"
+            "namespace esphome {\n"
+            "struct AppShim {\n"
+            "    void feed_wdt() {}\n"
+            "};\n"
+            "inline AppShim App;\n"
+            "} // namespace esphome\n"
+        ),
+        "esphome/core/component.h": (
+            "#pragma once\n"
+            "namespace esphome {\n"
+            "namespace setup_priority {\n"
+            "constexpr float AFTER_WIFI = 250.0f;\n"
+            "} // namespace setup_priority\n"
+            "class Component {\n"
+            "public:\n"
+            "    virtual ~Component() = default;\n"
+            "    virtual void setup() {}\n"
+            "    virtual void loop() {}\n"
+            "    virtual void dump_config() {}\n"
+            "    virtual float get_setup_priority() const { return 0.0f; }\n"
+            "    virtual void on_shutdown() {}\n"
+            "    void mark_failed() {}\n"
+            "};\n"
+            "} // namespace esphome\n"
+        ),
+        "esphome/components/sensor/sensor.h": (
+            "#pragma once\n"
+            "namespace esphome { namespace sensor {\n"
+            "class Sensor {\n"
+            "public:\n"
+            "    float state = 0.0f;\n"
+            "    bool has_val = false;\n"
+            "    void publish_state(float v) { state = v; has_val = true; }\n"
+            "};\n"
+            "} }\n"
+            "#define SUB_SENSOR(name) \\\n"
+            "protected: esphome::sensor::Sensor *name##_sensor_{nullptr}; \\\n"
+            "public: void set_##name##_sensor(esphome::sensor::Sensor *s) { this->name##_sensor_ = s; }\n"
+        ),
+        "esphome/components/binary_sensor/binary_sensor.h": (
+            "#pragma once\n"
+            "namespace esphome { namespace binary_sensor {\n"
+            "class BinarySensor {\n"
+            "public:\n"
+            "    bool state = false;\n"
+            "    void publish_state(bool v) { state = v; }\n"
+            "};\n"
+            "} }\n"
+            "#define SUB_BINARY_SENSOR(name) \\\n"
+            "protected: esphome::binary_sensor::BinarySensor *name##_binary_sensor_{nullptr}; \\\n"
+            "public: void set_##name##_binary_sensor(esphome::binary_sensor::BinarySensor *s) { this->name##_binary_sensor_ = s; }\n"
+        ),
+        "esphome/components/switch/switch.h": (
+            "#pragma once\n"
+            "namespace esphome { namespace switch_ {\n"
+            "class Switch {\n"
+            "public:\n"
+            "    bool state = false;\n"
+            "    void publish_state(bool v) { state = v; }\n"
+            "};\n"
+            "} }\n"
+            "#define SUB_SWITCH(name) \\\n"
+            "protected: esphome::switch_::Switch *name##_switch_{nullptr}; \\\n"
+            "public: void set_##name##_switch(esphome::switch_::Switch *s) { this->name##_switch_ = s; }\n"
+        ),
+        "esphome/components/number/number.h": (
+            "#pragma once\n"
+            "namespace esphome { namespace number {\n"
+            "class Number {\n"
+            "public:\n"
+            "    float state = 0.0f;\n"
+            "    void publish_state(float v) { state = v; }\n"
+            "};\n"
+            "} }\n"
+            "#define SUB_NUMBER(name) \\\n"
+            "protected: esphome::number::Number *name##_number_{nullptr}; \\\n"
+            "public: void set_##name##_number(esphome::number::Number *s) { this->name##_number_ = s; }\n"
+        ),
+        "esphome/components/select/select.h": (
+            "#pragma once\n"
+            "#include <cstddef>\n"
+            "#include <string>\n"
+            "#include <utility>\n"
+            "#include <vector>\n"
+            "namespace esphome { namespace select {\n"
+            "class Select {\n"
+            "public:\n"
+            "    std::string state;\n"
+            "    std::vector<std::string> options_;\n"
+            "    void set_options(std::vector<std::string> opts) { options_ = std::move(opts); }\n"
+            "    void publish_state(const std::string &v) { state = v; }\n"
+            "    void publish_state(size_t idx) { if (idx < options_.size()) state = options_[idx]; }\n"
+            "};\n"
+            "} }\n"
+            "#define SUB_SELECT(name) \\\n"
+            "protected: esphome::select::Select *name##_select_{nullptr}; \\\n"
+            "public: void set_##name##_select(esphome::select::Select *s) { this->name##_select_ = s; }\n"
+        ),
+        "esphome/components/text_sensor/text_sensor.h": (
+            "#pragma once\n"
+            "#include <string>\n"
+            "namespace esphome { namespace text_sensor {\n"
+            "class TextSensor {\n"
+            "public:\n"
+            "    std::string state;\n"
+            "    void publish_state(const std::string &v) { state = v; }\n"
+            "    void publish_state(const char *v) { state = v ? v : \"\"; }\n"
+            "};\n"
+            "} }\n"
+            "#define SUB_TEXT_SENSOR(name) \\\n"
+            "protected: esphome::text_sensor::TextSensor *name##_text_sensor_{nullptr}; \\\n"
+            "public: void set_##name##_text_sensor(esphome::text_sensor::TextSensor *s) { this->name##_text_sensor_ = s; }\n"
+        ),
+        "esphome/components/button/button.h": (
+            "#pragma once\n"
+            "namespace esphome { namespace button {\n"
+            "class Button {};\n"
+            "} }\n"
+            "#define SUB_BUTTON(name) \\\n"
+            "protected: esphome::button::Button *name##_button_{nullptr}; \\\n"
+            "public: void set_##name##_button(esphome::button::Button *s) { this->name##_button_ = s; }\n"
+        ),
+    }
+    for rel, content in shims.items():
+        p = dst_dir / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(content, encoding="utf-8")
+
+    (dst_dir / "cuktech_bridge.h").write_text(
+        "#ifndef CUKTECH_BRIDGE_H\n"
+        "#define CUKTECH_BRIDGE_H\n\n"
+        "class CuktechBridge {\n"
+        "public:\n"
+        "    static CuktechBridge& GetInstance() {\n"
+        "        static CuktechBridge instance;\n"
+        "        return instance;\n"
+        "    }\n"
+        "    void Start();\n"
+        "private:\n"
+        "    CuktechBridge() = default;\n"
+        "    bool started_ = false;\n"
+        "};\n\n"
+        "#endif // CUKTECH_BRIDGE_H\n",
+        encoding="utf-8",
+    )
+
+    bridge_cc = r"""#include "cuktech_bridge.h"
+#include "cuktech_ble.h"
+#include "settings.h"
+#include "wifi_station.h"
+
+#include <esp_log.h>
+#include <esp_http_client.h>
+#include <cJSON.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
+#include <string>
+
+#define TAG "CuktechBridge"
+#define CUKTECH_SYNC_URL "http://192.168.1.29:8110/api/bridge/sync"
+
+namespace {
+struct BridgeEntities {
+    esphome::binary_sensor::BinarySensor connected;
+    esphome::binary_sensor::BinarySensor c1_active;
+    esphome::binary_sensor::BinarySensor c2_active;
+    esphome::binary_sensor::BinarySensor c3_active;
+    esphome::binary_sensor::BinarySensor a_active;
+
+    esphome::sensor::Sensor total_power;
+    esphome::sensor::Sensor c1_power, c2_power, c3_power, a_power;
+    esphome::sensor::Sensor c1_current, c2_current, c3_current, a_current;
+    esphome::sensor::Sensor c1_voltage, c2_voltage, c3_voltage, a_voltage;
+
+    esphome::text_sensor::TextSensor chipset;
+    esphome::text_sensor::TextSensor protocol;
+    esphome::text_sensor::TextSensor version;
+    esphome::text_sensor::TextSensor ble_status;
+    esphome::text_sensor::TextSensor c1_protocol, c2_protocol, c3_protocol, a_protocol;
+
+    esphome::switch_::Switch enable_controlling;
+    esphome::switch_::Switch screen_dir_lock;
+    esphome::switch_::Switch screen_saver;
+    esphome::switch_::Switch c1_port, c2_port, c3_port, a_port;
+    esphome::switch_::Switch c1_pd, c1_pps, c1_ufcs;
+    esphome::switch_::Switch c2_pd, c2_pps, c2_ufcs;
+    esphome::switch_::Switch c3_scp, c3_ufcs;
+    esphome::switch_::Switch a_scp, a_ufcs, a_always_on;
+
+    esphome::number::Number c1_countdown, c2_countdown, c3_countdown, a_countdown;
+    esphome::select::Select scene_mode, language, screen_saver_timeout;
+};
+
+void AttachEntities(esphome::cuktech_ble::CuktechBle& ble, BridgeEntities& e) {
+    ble.set_connected_binary_sensor(&e.connected);
+    ble.set_c1_active_binary_sensor(&e.c1_active);
+    ble.set_c2_active_binary_sensor(&e.c2_active);
+    ble.set_c3_active_binary_sensor(&e.c3_active);
+    ble.set_a_active_binary_sensor(&e.a_active);
+
+    ble.set_total_power_sensor(&e.total_power);
+    ble.set_c1_power_sensor(&e.c1_power);
+    ble.set_c2_power_sensor(&e.c2_power);
+    ble.set_c3_power_sensor(&e.c3_power);
+    ble.set_a_power_sensor(&e.a_power);
+    ble.set_c1_current_sensor(&e.c1_current);
+    ble.set_c2_current_sensor(&e.c2_current);
+    ble.set_c3_current_sensor(&e.c3_current);
+    ble.set_a_current_sensor(&e.a_current);
+    ble.set_c1_voltage_sensor(&e.c1_voltage);
+    ble.set_c2_voltage_sensor(&e.c2_voltage);
+    ble.set_c3_voltage_sensor(&e.c3_voltage);
+    ble.set_a_voltage_sensor(&e.a_voltage);
+
+    ble.set_chipset_text_sensor(&e.chipset);
+    ble.set_protocol_text_sensor(&e.protocol);
+    ble.set_version_text_sensor(&e.version);
+    ble.set_ble_status_text_sensor(&e.ble_status);
+    ble.set_c1_protocol_text_sensor(&e.c1_protocol);
+    ble.set_c2_protocol_text_sensor(&e.c2_protocol);
+    ble.set_c3_protocol_text_sensor(&e.c3_protocol);
+    ble.set_a_protocol_text_sensor(&e.a_protocol);
+
+    ble.set_enable_controlling_switch(&e.enable_controlling);
+    ble.set_screen_dir_lock_switch(&e.screen_dir_lock);
+    ble.set_screen_saver_switch(&e.screen_saver);
+    ble.set_c1_port_switch(&e.c1_port);
+    ble.set_c2_port_switch(&e.c2_port);
+    ble.set_c3_port_switch(&e.c3_port);
+    ble.set_a_port_switch(&e.a_port);
+    ble.set_c1_pd_switch(&e.c1_pd);
+    ble.set_c1_pps_switch(&e.c1_pps);
+    ble.set_c1_ufcs_switch(&e.c1_ufcs);
+    ble.set_c2_pd_switch(&e.c2_pd);
+    ble.set_c2_pps_switch(&e.c2_pps);
+    ble.set_c2_ufcs_switch(&e.c2_ufcs);
+    ble.set_c3_scp_switch(&e.c3_scp);
+    ble.set_c3_ufcs_switch(&e.c3_ufcs);
+    ble.set_a_scp_switch(&e.a_scp);
+    ble.set_a_ufcs_switch(&e.a_ufcs);
+    ble.set_a_always_on_switch(&e.a_always_on);
+
+    ble.set_c1_countdown_number(&e.c1_countdown);
+    ble.set_c2_countdown_number(&e.c2_countdown);
+    ble.set_c3_countdown_number(&e.c3_countdown);
+    ble.set_a_countdown_number(&e.a_countdown);
+
+    e.scene_mode.set_options({"AI Mode", "Digital Mode", "Single Port Mode", "Balance Mode"});
+    e.language.set_options({"English", "Simplified Chinese"});
+    e.screen_saver_timeout.set_options({"5 Min", "10 Min", "30 Min", "OFF", "1 Min"});
+    ble.set_scene_mode_select(&e.scene_mode);
+    ble.set_language_select(&e.language);
+    ble.set_screen_saver_timeout_select(&e.screen_saver_timeout);
+}
+
+cJSON* MakePortJson(
+    const esphome::binary_sensor::BinarySensor& active,
+    const esphome::sensor::Sensor& p,
+    const esphome::sensor::Sensor& v,
+    const esphome::sensor::Sensor& c,
+    const esphome::text_sensor::TextSensor& proto,
+    const esphome::switch_::Switch& sw,
+    const esphome::number::Number& cd,
+    cJSON* sw_map
+) {
+    cJSON* obj = cJSON_CreateObject();
+    cJSON_AddBoolToObject(obj, "active", active.state);
+    cJSON_AddNumberToObject(obj, "power", p.state);
+    cJSON_AddNumberToObject(obj, "voltage", v.state);
+    cJSON_AddNumberToObject(obj, "current", c.state);
+    cJSON_AddStringToObject(obj, "protocol", proto.state.empty() ? "idle" : proto.state.c_str());
+    cJSON_AddBoolToObject(obj, "switch", sw.state);
+    cJSON_AddNumberToObject(obj, "countdown", (int)cd.state);
+    cJSON_AddItemToObject(obj, "switches", sw_map);
+    return obj;
+}
+
+void DispatchCommand(esphome::cuktech_ble::CuktechBle& ble, cJSON* cmd) {
+    cJSON* act_item = cJSON_GetObjectItem(cmd, "action");
+    if (!cJSON_IsString(act_item) || !act_item->valuestring) return;
+    std::string action = act_item->valuestring;
+
+    if (action == "toggle_controlling") {
+        cJSON* v = cJSON_GetObjectItem(cmd, "value");
+        ble.set_enable_controlling(cJSON_IsTrue(v));
+    } else if (action == "set_port_switch") {
+        cJSON* p = cJSON_GetObjectItem(cmd, "port");
+        cJSON* v = cJSON_GetObjectItem(cmd, "value");
+        if (!cJSON_IsString(p) || !p->valuestring) return;
+        std::string port = p->valuestring;
+        bool val = cJSON_IsTrue(v);
+        if (port == "c1") ble.set_c1_port(val);
+        else if (port == "c2") ble.set_c2_port(val);
+        else if (port == "c3") ble.set_c3_port(val);
+        else if (port == "a") ble.set_a_port(val);
+    } else if (action == "set_protocol_switch") {
+        cJSON* p = cJSON_GetObjectItem(cmd, "port");
+        cJSON* pr = cJSON_GetObjectItem(cmd, "protocol");
+        cJSON* v = cJSON_GetObjectItem(cmd, "value");
+        if (!cJSON_IsString(p) || !cJSON_IsString(pr)) return;
+        std::string port = p->valuestring;
+        std::string proto = pr->valuestring;
+        bool val = cJSON_IsTrue(v);
+        if (port == "c1") {
+            if (proto == "pd") ble.set_c1_pd(val);
+            else if (proto == "pps") ble.set_c1_pps(val);
+            else if (proto == "ufcs") ble.set_c1_ufcs(val);
+        } else if (port == "c2") {
+            if (proto == "pd") ble.set_c2_pd(val);
+            else if (proto == "pps") ble.set_c2_pps(val);
+            else if (proto == "ufcs") ble.set_c2_ufcs(val);
+        } else if (port == "c3") {
+            if (proto == "scp") ble.set_c3_scp(val);
+            else if (proto == "ufcs") ble.set_c3_ufcs(val);
+        } else if (port == "a") {
+            if (proto == "scp") ble.set_a_scp(val);
+            else if (proto == "ufcs") ble.set_a_ufcs(val);
+            else if (proto == "always_on") ble.set_a_always_on(val);
+        }
+    } else if (action == "set_countdown") {
+        cJSON* p = cJSON_GetObjectItem(cmd, "port");
+        cJSON* m = cJSON_GetObjectItem(cmd, "minutes");
+        if (!cJSON_IsString(p) || !cJSON_IsNumber(m)) return;
+        std::string port = p->valuestring;
+        float mins = (float)m->valuedouble;
+        if (port == "c1") ble.set_c1_countdown(mins);
+        else if (port == "c2") ble.set_c2_countdown(mins);
+        else if (port == "c3") ble.set_c3_countdown(mins);
+        else if (port == "a") ble.set_a_countdown(mins);
+    } else if (action == "set_select") {
+        cJSON* k = cJSON_GetObjectItem(cmd, "key");
+        cJSON* o = cJSON_GetObjectItem(cmd, "option");
+        if (!cJSON_IsString(k) || !cJSON_IsString(o)) return;
+        std::string key = k->valuestring;
+        if (key == "scene_mode") ble.set_scene_mode(o->valuestring);
+        else if (key == "language") ble.set_language(o->valuestring);
+        else if (key == "screen_saver_timeout") ble.set_screen_saver_timeout(o->valuestring);
+    } else if (action == "set_setting_switch") {
+        cJSON* k = cJSON_GetObjectItem(cmd, "key");
+        cJSON* v = cJSON_GetObjectItem(cmd, "value");
+        if (!cJSON_IsString(k)) return;
+        std::string key = k->valuestring;
+        bool val = cJSON_IsTrue(v);
+        if (key == "screen_saver") ble.set_screen_saver(val);
+        else if (key == "screen_dir_lock") ble.set_screen_dir_lock(val);
+    }
+}
+
+void CuktechBridgeTask(void* arg) {
+    (void)arg;
+    static esphome::cuktech_ble::CuktechBle ble;
+    static BridgeEntities ent;
+    AttachEntities(ble, ent);
+
+    std::string mac;
+    std::string token;
+    std::string key;
+    bool controlling = true;
+    {
+        Settings s("cuktech", false);
+        mac = s.GetString("mac", "");
+        token = s.GetString("token", "");
+        key = s.GetString("key", "");
+        controlling = s.GetInt("controlling", 1) != 0;
+    }
+
+    ble.set_device_name("CUKTECH 10 Ultra");
+    ble.set_model("ad1204");
+    ble.set_ble_mac(mac);
+    ble.set_ble_token(token);
+    ble.set_ble_key(key);
+    ble.setup();
+    ble.check_config();
+
+    vTaskDelay(pdMS_TO_TICKS(600));
+    if (mac.size() == 17 && token.size() >= 24 && controlling) {
+        ble.set_enable_controlling(true);
+    }
+
+    int ticks = 0;
+    while (true) {
+        ble.loop();
+        vTaskDelay(pdMS_TO_TICKS(50));
+        ticks++;
+
+        if (ticks % 40 != 0) continue;
+        if (!WifiStation::GetInstance().IsConnected()) continue;
+
+        cJSON* root = cJSON_CreateObject();
+        cJSON_AddBoolToObject(root, "connected", ent.connected.state);
+        cJSON_AddBoolToObject(root, "controlling", ble.controlling_enabled());
+        cJSON_AddStringToObject(root, "ble_status", ent.ble_status.state.empty() ? "idle" : ent.ble_status.state.c_str());
+        cJSON_AddStringToObject(root, "chipset", ent.chipset.state.c_str());
+        cJSON_AddStringToObject(root, "protocol", ent.protocol.state.c_str());
+        cJSON_AddStringToObject(root, "version", ent.version.state.c_str());
+        cJSON_AddNumberToObject(root, "total_power", ent.total_power.state);
+        cJSON_AddStringToObject(root, "scene_mode", ent.scene_mode.state.c_str());
+        cJSON_AddStringToObject(root, "language", ent.language.state.c_str());
+        cJSON_AddStringToObject(root, "screen_saver_timeout", ent.screen_saver_timeout.state.c_str());
+        cJSON_AddBoolToObject(root, "screen_saver", ent.screen_saver.state);
+        cJSON_AddBoolToObject(root, "screen_dir_lock", ent.screen_dir_lock.state);
+
+        cJSON* ports = cJSON_CreateObject();
+        cJSON* sw_c1 = cJSON_CreateObject();
+        cJSON_AddBoolToObject(sw_c1, "pd", ent.c1_pd.state);
+        cJSON_AddBoolToObject(sw_c1, "pps", ent.c1_pps.state);
+        cJSON_AddBoolToObject(sw_c1, "ufcs", ent.c1_ufcs.state);
+        cJSON_AddItemToObject(ports, "c1", MakePortJson(ent.c1_active, ent.c1_power, ent.c1_voltage, ent.c1_current, ent.c1_protocol, ent.c1_port, ent.c1_countdown, sw_c1));
+
+        cJSON* sw_c2 = cJSON_CreateObject();
+        cJSON_AddBoolToObject(sw_c2, "pd", ent.c2_pd.state);
+        cJSON_AddBoolToObject(sw_c2, "pps", ent.c2_pps.state);
+        cJSON_AddBoolToObject(sw_c2, "ufcs", ent.c2_ufcs.state);
+        cJSON_AddItemToObject(ports, "c2", MakePortJson(ent.c2_active, ent.c2_power, ent.c2_voltage, ent.c2_current, ent.c2_protocol, ent.c2_port, ent.c2_countdown, sw_c2));
+
+        cJSON* sw_c3 = cJSON_CreateObject();
+        cJSON_AddBoolToObject(sw_c3, "scp", ent.c3_scp.state);
+        cJSON_AddBoolToObject(sw_c3, "ufcs", ent.c3_ufcs.state);
+        cJSON_AddItemToObject(ports, "c3", MakePortJson(ent.c3_active, ent.c3_power, ent.c3_voltage, ent.c3_current, ent.c3_protocol, ent.c3_port, ent.c3_countdown, sw_c3));
+
+        cJSON* sw_a = cJSON_CreateObject();
+        cJSON_AddBoolToObject(sw_a, "scp", ent.a_scp.state);
+        cJSON_AddBoolToObject(sw_a, "ufcs", ent.a_ufcs.state);
+        cJSON_AddBoolToObject(sw_a, "always_on", ent.a_always_on.state);
+        cJSON_AddItemToObject(ports, "a", MakePortJson(ent.a_active, ent.a_power, ent.a_voltage, ent.a_current, ent.a_protocol, ent.a_port, ent.a_countdown, sw_a));
+
+        cJSON_AddItemToObject(root, "ports", ports);
+        char* json_str = cJSON_PrintUnformatted(root);
+        cJSON_Delete(root);
+        if (!json_str) continue;
+
+        esp_http_client_config_t cfg = {};
+        cfg.url = CUKTECH_SYNC_URL;
+        cfg.timeout_ms = 2500;
+        cfg.method = HTTP_METHOD_POST;
+        esp_http_client_handle_t client = esp_http_client_init(&cfg);
+        if (client) {
+            esp_http_client_set_header(client, "Content-Type", "application/json");
+            size_t len = strlen(json_str);
+            if (esp_http_client_open(client, len) == ESP_OK) {
+                esp_http_client_write(client, json_str, len);
+                esp_http_client_fetch_headers(client);
+                if (esp_http_client_get_status_code(client) == 200) {
+                    std::string resp;
+                    char buf[512];
+                    int rlen = 0;
+                    while ((rlen = esp_http_client_read(client, buf, sizeof(buf))) > 0) {
+                        resp.append(buf, rlen);
+                        if (resp.size() >= 4096) break;
+                    }
+                    if (!resp.empty()) {
+                        cJSON* rjson = cJSON_Parse(resp.c_str());
+                        if (rjson) {
+                            cJSON* rcfg = cJSON_GetObjectItem(rjson, "config");
+                            if (cJSON_IsObject(rcfg)) {
+                                cJSON* cmac = cJSON_GetObjectItem(rcfg, "mac");
+                                cJSON* ctok = cJSON_GetObjectItem(rcfg, "token");
+                                cJSON* ckey = cJSON_GetObjectItem(rcfg, "key");
+                                cJSON* cctl = cJSON_GetObjectItem(rcfg, "controlling");
+                                std::string nmac = (cJSON_IsString(cmac) && cmac->valuestring) ? cmac->valuestring : "";
+                                std::string ntok = (cJSON_IsString(ctok) && ctok->valuestring) ? ctok->valuestring : "";
+                                std::string nkey = (cJSON_IsString(ckey) && ckey->valuestring) ? ckey->valuestring : "";
+                                bool nctl = cJSON_IsBool(cctl) ? cJSON_IsTrue(cctl) : controlling;
+
+                                bool cred_changed = (nmac != mac || ntok != token || nkey != key);
+                                if (cred_changed || nctl != controlling) {
+                                    mac = nmac;
+                                    token = ntok;
+                                    key = nkey;
+                                    controlling = nctl;
+                                    {
+                                        Settings s("cuktech", true);
+                                        s.SetString("mac", mac);
+                                        s.SetString("token", token);
+                                        s.SetString("key", key);
+                                        s.SetInt("controlling", controlling ? 1 : 0);
+                                    }
+                                    ble.set_ble_mac(mac);
+                                    ble.set_ble_token(token);
+                                    ble.set_ble_key(key);
+                                    ble.check_config();
+                                    if (mac.size() == 17 && token.size() >= 24) {
+                                        ble.set_enable_controlling(controlling);
+                                    } else {
+                                        ble.set_enable_controlling(false);
+                                    }
+                                }
+                            }
+                            cJSON* cmds = cJSON_GetObjectItem(rjson, "commands");
+                            if (cJSON_IsArray(cmds)) {
+                                cJSON* item = nullptr;
+                                cJSON_ArrayForEach(item, cmds) {
+                                    DispatchCommand(ble, item);
+                                }
+                            }
+                            cJSON_Delete(rjson);
+                        }
+                    }
+                }
+                esp_http_client_close(client);
+            }
+            esp_http_client_cleanup(client);
+        }
+        cJSON_free(json_str);
+    }
+    vTaskDelete(NULL);
+}
+} // namespace
+
+void CuktechBridge::Start() {
+    if (started_) return;
+    started_ = true;
+    xTaskCreate(CuktechBridgeTask, "cuktech_bridge", 8192, nullptr, 2, nullptr);
+    ESP_LOGI(TAG, "CuktechBridge task started");
+}
+"""
+    (dst_dir / "cuktech_bridge.cc").write_text(bridge_cc, encoding="utf-8")
+    print(f"[OK] Installed Cuktech BLE + Bridge into {dst_dir}")
+
+
 def main() -> int:
-    if len(sys.argv) != 2:
-        print("Usage: python3 apply_patches.py <path-to-xiaozhi-src>", file=sys.stderr)
+    if len(sys.argv) < 2 or len(sys.argv) > 3:
+        print("Usage: python3 apply_patches.py <path-to-xiaozhi-src> [<path-to-cuktech-repo>]", file=sys.stderr)
         return 1
 
     root = Path(sys.argv[1]).resolve()
@@ -1453,6 +2086,12 @@ def main() -> int:
         print(f"Error: directory not found: {root}", file=sys.stderr)
         return 1
 
+    cuktech_root = Path(sys.argv[2]).resolve() if len(sys.argv) == 3 else (root.parent / "cuktech_src")
+    if not cuktech_root.is_dir():
+        print(f"Error: cuktech repo not found: {cuktech_root}", file=sys.stderr)
+        return 1
+
+    install_cuktech_ble(root, cuktech_root)
     patch_board_config_h(root)
     patch_compact_wifi_board_lcd(root)
     patch_board_config_json(root)
