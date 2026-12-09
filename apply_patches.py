@@ -667,12 +667,16 @@ def patch_board_config_json(root: Path) -> None:
                     "CONFIG_BT_NIMBLE_NVS_PERSIST=y",
                     "CONFIG_BT_NIMBLE_ATT_PREFERRED_MTU=247",
                     "CONFIG_BT_NIMBLE_MEM_ALLOC_MODE_EXTERNAL=y",
-                    "CONFIG_BT_NIMBLE_HOST_TASK_STACK_SIZE=5120",
-                    "CONFIG_BT_NIMBLE_MSYS_1_BLOCK_COUNT=12",
-                    "CONFIG_BT_NIMBLE_MSYS_2_BLOCK_COUNT=12",
+                    "CONFIG_BT_NIMBLE_HOST_TASK_STACK_SIZE=4096",
+                    "CONFIG_BT_NIMBLE_MSYS_1_BLOCK_COUNT=8",
+                    "CONFIG_BT_NIMBLE_MSYS_2_BLOCK_COUNT=8",
                     "CONFIG_BT_NIMBLE_MAX_BONDS=2",
                     "CONFIG_BT_NIMBLE_MAX_CCCDS=8",
                     "CONFIG_MBEDTLS_CCM_C=y",
+                    "CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=64",
+                    "CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y",
+                    "CONFIG_ESP_COEX_SW_COEXIST_ENABLE=y",
+                    "CONFIG_BT_NIMBLE_LOG_LEVEL_WARNING=y",
                 ],
             }
         ],
@@ -1908,10 +1912,6 @@ def patch_application_cc(root: Path) -> None:
         "            tick_count++;\n"
         "\n"
         "            auto& weather_service = WeatherService::GetInstance();\n"
-        "            if (tick_count == 2 || tick_count % 3 == 0) {\n"
-        "                weather_service.FetchWeatherData();\n"
-        "            }\n"
-        "\n"
         "            auto& board = Board::GetInstance();\n"
         "            auto* bl = board.GetBacklight();\n"
         "            auto display = board.GetDisplay();\n"
@@ -1924,6 +1924,10 @@ def patch_application_cc(root: Path) -> None:
         "                    display->HideIdleCard();\n"
         "                }\n"
         "                continue;\n"
+        "            }\n"
+        "\n"
+        "            if (tick_count == 2 || tick_count % 5 == 0) {\n"
+        "                weather_service.FetchWeatherData();\n"
         "            }\n"
         "\n"
         "            const auto& info = weather_service.GetWeatherInfo();\n"
@@ -2211,6 +2215,7 @@ def install_cuktech_ble(root: Path, cuktech_root: Path) -> None:
 #include "cuktech_ble.h"
 #include "settings.h"
 #include "wifi_station.h"
+#include "application.h"
 
 #include <esp_log.h>
 #include <esp_http_client.h>
@@ -2436,7 +2441,7 @@ void CuktechBridgeTask(void* arg) {
     ble.setup();
     ble.check_config();
 
-    vTaskDelay(pdMS_TO_TICKS(600));
+    vTaskDelay(pdMS_TO_TICKS(8000));
     if (mac.size() == 17 && token.size() >= 24 && controlling) {
         ble.set_enable_controlling(true);
     }
@@ -2448,8 +2453,9 @@ void CuktechBridgeTask(void* arg) {
         vTaskDelay(pdMS_TO_TICKS(50));
 
         int64_t now_ms = esp_timer_get_time() / 1000;
-        if (last_sync_ms != 0 && (now_ms - last_sync_ms) < 2500) continue;
+        if (last_sync_ms != 0 && (now_ms - last_sync_ms) < 4000) continue;
         if (!WifiStation::GetInstance().IsConnected()) continue;
+        if (Application::GetInstance().GetDeviceState() != kDeviceStateIdle) continue;
         last_sync_ms = now_ms;
         sync_count++;
 
