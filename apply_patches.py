@@ -2687,6 +2687,9 @@ public:
 
     bool Send(const RfCode& rf, int repeat = 8);
     bool Learn(int timeout_ms, RfCode& out_rf);
+    bool HoldStart(const RfCode& rf, int timeout_ms = 1500);
+    bool HoldPing(int timeout_ms = 1500);
+    void StopHold();
 
     void RegisterHttpHandlers(httpd_handle_t server);
     void RegisterMcpTools();
@@ -2696,8 +2699,15 @@ private:
     Rf433Service(const Rf433Service&) = delete;
     Rf433Service& operator=(const Rf433Service&) = delete;
 
+    void StopHoldLocked();
+
     void* mutex_ = nullptr;
     volatile bool learning_ = false;
+    void* hold_tx_chan_ = nullptr;
+    void* hold_enc_ = nullptr;
+    void* hold_timer_ = nullptr;
+    bool holding_ = false;
+    std::vector<uint32_t> hold_syms_raw_;
 };
 
 #endif // RF433_SERVICE_H
@@ -2984,6 +2994,59 @@ static esp_err_t HandleRfSend(httpd_req_t* req) {
     return ESP_OK;
 }
 
+static esp_err_t HandleRfHold(httpd_req_t* req) {
+    std::string body;
+    if (ReadBodyJson(req, body) != ESP_OK) {
+        httpd_resp_set_status(req, "400 Bad Request");
+        httpd_resp_set_type(req, "application/json");
+        httpd_resp_sendstr(req, "{\"ok\":false,\"error\":\"invalid_body\"}");
+        return ESP_OK;
+    }
+    cJSON* root = cJSON_Parse(body.c_str());
+    if (!root) {
+        httpd_resp_set_status(req, "400 Bad Request");
+        httpd_resp_set_type(req, "application/json");
+        httpd_resp_sendstr(req, "{\"ok\":false,\"error\":\"invalid_json\"}");
+        return ESP_OK;
+    }
+    cJSON* ja = cJSON_GetObjectItem(root, "action");
+    std::string action = (cJSON_IsString(ja) && ja->valuestring) ? ja->valuestring : "";
+    cJSON* jt = cJSON_GetObjectItem(root, "timeout_ms");
+    int timeout_ms = cJSON_IsNumber(jt) ? std::clamp(jt->valueint, 500, 15000) : 1500;
+
+    httpd_resp_set_type(req, "application/json");
+    if (action == "stop") {
+        cJSON_Delete(root);
+        Rf433Service::GetInstance().StopHold();
+        httpd_resp_sendstr(req, "{\"ok\":true,\"holding\":false}");
+        return ESP_OK;
+    }
+    if (action == "ping") {
+        cJSON_Delete(root);
+        bool holding = Rf433Service::GetInstance().HoldPing(timeout_ms);
+        httpd_resp_sendstr(req, holding ? "{\"ok\":true,\"holding\":true}" : "{\"ok\":true,\"holding\":false}");
+        return ESP_OK;
+    }
+    if (action == "start") {
+        RfCode rf;
+        int dummy_rep = 1;
+        bool parsed = ParseRfJson(root, rf, dummy_rep);
+        cJSON_Delete(root);
+        if (!parsed) {
+            httpd_resp_set_status(req, "400 Bad Request");
+            httpd_resp_sendstr(req, "{\"ok\":false,\"error\":\"invalid_rf_payload\"}");
+            return ESP_OK;
+        }
+        bool ok = Rf433Service::GetInstance().HoldStart(rf, timeout_ms);
+        httpd_resp_sendstr(req, ok ? "{\"ok\":true,\"holding\":true}" : "{\"ok\":false,\"error\":\"hold_failed\"}");
+        return ESP_OK;
+    }
+    cJSON_Delete(root);
+    httpd_resp_set_status(req, "400 Bad Request");
+    httpd_resp_sendstr(req, "{\"ok\":false,\"error\":\"invalid_action\"}");
+    return ESP_OK;
+}
+
 static esp_err_t HandleRfLearn(httpd_req_t* req) {
     int timeout_ms = 12000;
     if (req->content_len > 0 && req->content_len <= 1024) {
@@ -3060,20 +3123,22 @@ Rf433Service::Rf433Service() {
     rx_io.pull_up_en = GPIO_PULLUP_DISABLE;
     rx_io.pull_down_en = GPIO_PULLDOWN_ENABLE;
     gpio_config(&rx_io);
+
+    esp_timer_create_args_t targs = {};
+    targs.callback = [](void* /*arg*/) {
+        Rf433Service::GetInstance().StopHold();
+    };
+    targs.name = "rf_hold_wd";
+    esp_timer_handle_t th = nullptr;
+    if (esp_timer_create(&targs, &th) == ESP_OK) {
+        hold_timer_ = th;
+    }
 }
 
-bool Rf433Service::Send(const RfCode& rf, int repeat) {
-    SemaphoreHandle_t mtx = static_cast<SemaphoreHandle_t>(mutex_);
-    if (mtx && xSemaphoreTake(mtx, pdMS_TO_TICKS(5000)) != pdTRUE) {
-        return false;
-    }
-
-    std::vector<rmt_symbol_word_t> frame;
+static bool BuildFrameSymbols(const RfCode& rf, std::vector<rmt_symbol_word_t>& frame) {
+    frame.clear();
     if (rf.protocol == 0) {
-        if (rf.raw.size() < 4) {
-            if (mtx) xSemaphoreGive(mtx);
-            return false;
-        }
+        if (rf.raw.size() < 4) return false;
         for (size_t i = 0; i + 1 < rf.raw.size(); i += 2) {
             rmt_symbol_word_t sym = {};
             sym.level0 = 1;
@@ -3087,29 +3152,157 @@ bool Rf433Service::Send(const RfCode& rf, int repeat) {
             sym.level0 = 1;
             sym.duration0 = clamp_us(rf.raw.back());
             sym.level1 = 0;
-            sym.duration1 = 5000;
+            sym.duration1 = 9500;
             frame.push_back(sym);
         }
-    } else {
-        int T = std::clamp(rf.pulse_us, 80, 3000);
-        int bits = std::clamp(rf.bits, 4, 32);
-        int long_mul = (rf.protocol == 2) ? 2 : 3;
-        int sync_mul = (rf.protocol == 2) ? 10 : 31;
-        for (int i = bits - 1; i >= 0; --i) {
-            bool bit = ((rf.code >> i) & 1U) != 0;
-            rmt_symbol_word_t sym = {};
-            sym.level0 = 1;
-            sym.duration0 = clamp_us(bit ? (long_mul * T) : T);
-            sym.level1 = 0;
-            sym.duration1 = clamp_us(bit ? T : (long_mul * T));
-            frame.push_back(sym);
+        return !frame.empty();
+    }
+    int T = std::clamp(rf.pulse_us, 80, 3000);
+    int bits = std::clamp(rf.bits, 4, 32);
+    int long_mul = (rf.protocol == 2) ? 2 : 3;
+    int sync_mul = (rf.protocol == 2) ? 10 : 31;
+    for (int i = bits - 1; i >= 0; --i) {
+        bool bit = ((rf.code >> i) & 1U) != 0;
+        rmt_symbol_word_t sym = {};
+        sym.level0 = 1;
+        sym.duration0 = clamp_us(bit ? (long_mul * T) : T);
+        sym.level1 = 0;
+        sym.duration1 = clamp_us(bit ? T : (long_mul * T));
+        frame.push_back(sym);
+    }
+    rmt_symbol_word_t sync = {};
+    sync.level0 = 1;
+    sync.duration0 = clamp_us(T);
+    sync.level1 = 0;
+    sync.duration1 = clamp_us(sync_mul * T);
+    frame.push_back(sync);
+    return !frame.empty();
+}
+
+void Rf433Service::StopHoldLocked() {
+    if (hold_timer_) {
+        esp_timer_stop(static_cast<esp_timer_handle_t>(hold_timer_));
+    }
+    if (hold_tx_chan_) {
+        rmt_disable(static_cast<rmt_channel_handle_t>(hold_tx_chan_));
+    }
+    if (hold_enc_) {
+        rmt_del_encoder(static_cast<rmt_encoder_handle_t>(hold_enc_));
+        hold_enc_ = nullptr;
+    }
+    if (hold_tx_chan_) {
+        rmt_del_channel(static_cast<rmt_channel_handle_t>(hold_tx_chan_));
+        hold_tx_chan_ = nullptr;
+    }
+    holding_ = false;
+    hold_syms_raw_.clear();
+    gpio_set_direction(RF433_TX_GPIO, GPIO_MODE_OUTPUT);
+    gpio_set_level(RF433_TX_GPIO, 0);
+}
+
+void Rf433Service::StopHold() {
+    SemaphoreHandle_t mtx = static_cast<SemaphoreHandle_t>(mutex_);
+    if (mtx && xSemaphoreTake(mtx, pdMS_TO_TICKS(2000)) != pdTRUE) {
+        return;
+    }
+    StopHoldLocked();
+    if (mtx) xSemaphoreGive(mtx);
+}
+
+bool Rf433Service::HoldStart(const RfCode& rf, int timeout_ms) {
+    SemaphoreHandle_t mtx = static_cast<SemaphoreHandle_t>(mutex_);
+    if (mtx && xSemaphoreTake(mtx, pdMS_TO_TICKS(2000)) != pdTRUE) {
+        return false;
+    }
+    StopHoldLocked();
+
+    std::vector<rmt_symbol_word_t> frame;
+    if (!BuildFrameSymbols(rf, frame) || frame.size() > 96) {
+        if (mtx) xSemaphoreGive(mtx);
+        return false;
+    }
+    hold_syms_raw_.resize(frame.size());
+    static_assert(sizeof(rmt_symbol_word_t) == sizeof(uint32_t), "rmt_symbol_word_t size");
+    memcpy(hold_syms_raw_.data(), frame.data(), frame.size() * sizeof(uint32_t));
+
+    rmt_tx_channel_config_t tx_cfg = {};
+    tx_cfg.gpio_num = RF433_TX_GPIO;
+    tx_cfg.clk_src = RMT_CLK_SRC_DEFAULT;
+    tx_cfg.resolution_hz = 1000000;
+    tx_cfg.mem_block_symbols = 96;
+    tx_cfg.trans_queue_depth = 4;
+
+    rmt_channel_handle_t tx_chan = nullptr;
+    rmt_encoder_handle_t copy_enc = nullptr;
+    bool ok = false;
+
+    if (rmt_new_tx_channel(&tx_cfg, &tx_chan) == ESP_OK) {
+        rmt_copy_encoder_config_t enc_cfg = {};
+        if (rmt_new_copy_encoder(&enc_cfg, &copy_enc) == ESP_OK) {
+            if (rmt_enable(tx_chan) == ESP_OK) {
+                rmt_transmit_config_t trans_cfg = {};
+                trans_cfg.loop_count = -1;
+                trans_cfg.flags.eot_level = 0;
+                if (rmt_transmit(tx_chan, copy_enc, hold_syms_raw_.data(),
+                                 hold_syms_raw_.size() * sizeof(rmt_symbol_word_t), &trans_cfg) == ESP_OK) {
+                    hold_tx_chan_ = tx_chan;
+                    hold_enc_ = copy_enc;
+                    holding_ = true;
+                    ok = true;
+                    if (hold_timer_) {
+                        int ms = std::clamp(timeout_ms, 500, 15000);
+                        esp_timer_start_once(static_cast<esp_timer_handle_t>(hold_timer_),
+                                             static_cast<uint64_t>(ms) * 1000ULL);
+                    }
+                } else {
+                    rmt_disable(tx_chan);
+                    rmt_del_encoder(copy_enc);
+                    rmt_del_channel(tx_chan);
+                }
+            } else {
+                rmt_del_encoder(copy_enc);
+                rmt_del_channel(tx_chan);
+            }
+        } else {
+            rmt_del_channel(tx_chan);
         }
-        rmt_symbol_word_t sync = {};
-        sync.level0 = 1;
-        sync.duration0 = clamp_us(T);
-        sync.level1 = 0;
-        sync.duration1 = clamp_us(sync_mul * T);
-        frame.push_back(sync);
+    }
+    if (!ok) {
+        hold_syms_raw_.clear();
+        gpio_set_direction(RF433_TX_GPIO, GPIO_MODE_OUTPUT);
+        gpio_set_level(RF433_TX_GPIO, 0);
+    }
+    if (mtx) xSemaphoreGive(mtx);
+    return ok;
+}
+
+bool Rf433Service::HoldPing(int timeout_ms) {
+    SemaphoreHandle_t mtx = static_cast<SemaphoreHandle_t>(mutex_);
+    if (mtx && xSemaphoreTake(mtx, pdMS_TO_TICKS(1000)) != pdTRUE) {
+        return false;
+    }
+    bool res = holding_;
+    if (holding_ && hold_timer_) {
+        esp_timer_stop(static_cast<esp_timer_handle_t>(hold_timer_));
+        int ms = std::clamp(timeout_ms, 500, 15000);
+        esp_timer_start_once(static_cast<esp_timer_handle_t>(hold_timer_),
+                             static_cast<uint64_t>(ms) * 1000ULL);
+    }
+    if (mtx) xSemaphoreGive(mtx);
+    return res;
+}
+
+bool Rf433Service::Send(const RfCode& rf, int repeat) {
+    SemaphoreHandle_t mtx = static_cast<SemaphoreHandle_t>(mutex_);
+    if (mtx && xSemaphoreTake(mtx, pdMS_TO_TICKS(5000)) != pdTRUE) {
+        return false;
+    }
+    StopHoldLocked();
+
+    std::vector<rmt_symbol_word_t> frame;
+    if (!BuildFrameSymbols(rf, frame)) {
+        if (mtx) xSemaphoreGive(mtx);
+        return false;
     }
 
     std::vector<rmt_symbol_word_t> tx_syms;
@@ -3164,6 +3357,7 @@ bool Rf433Service::Learn(int timeout_ms, RfCode& out_rf) {
     if (mtx && xSemaphoreTake(mtx, pdMS_TO_TICKS(2000)) != pdTRUE) {
         return false;
     }
+    StopHoldLocked();
 
     learning_ = true;
     const size_t kMaxSyms = 256;
@@ -3237,11 +3431,14 @@ bool Rf433Service::Learn(int timeout_ms, RfCode& out_rf) {
                             return;
                         }
                         RfCode dec;
-                        bool ok_dec = DecodeFramePairs(current, dec);
-                        if (!ok_dec && current.size() >= 13 &&
+                        bool ok_dec = false;
+                        if (current.size() >= 13 &&
                             (current.back().lo <= 50 || current.back().lo >= 3500)) {
                             std::vector<PulsePair> trimmed(current.begin(), current.end() - 1);
                             ok_dec = DecodeFramePairs(trimmed, dec);
+                        }
+                        if (!ok_dec) {
+                            ok_dec = DecodeFramePairs(current, dec);
                         }
                         if (ok_dec) {
                             bool matched = false;
@@ -3381,9 +3578,16 @@ void Rf433Service::RegisterHttpHandlers(httpd_handle_t server) {
         .handler = HandleRfLearn,
         .user_ctx = nullptr,
     };
+    httpd_uri_t rf_hold = {
+        .uri = "/api/rf/hold",
+        .method = HTTP_POST,
+        .handler = HandleRfHold,
+        .user_ctx = nullptr,
+    };
     httpd_register_uri_handler(server, &rf_status);
     httpd_register_uri_handler(server, &rf_send);
     httpd_register_uri_handler(server, &rf_learn);
+    httpd_register_uri_handler(server, &rf_hold);
     ESP_LOGI(TAG, "Registered HTTP RF handlers on OTA server");
 }
 
@@ -3484,7 +3688,8 @@ def patch_ota_server_cc(root: Path) -> None:
     new_cfg = (
         "  httpd_config_t config = HTTPD_DEFAULT_CONFIG();\n"
         "  config.server_port = port;\n"
-        "  config.max_uri_handlers = 10;\n"
+        "  config.max_uri_handlers = 12;\n"
+        "  config.lru_purge_enable = true;\n"
         "  config.recv_wait_timeout = 15;\n"
         "  config.send_wait_timeout = 15;"
     )
