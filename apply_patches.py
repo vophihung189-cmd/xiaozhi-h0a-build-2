@@ -61,7 +61,10 @@ def patch_board_config_h(root: Path) -> None:
         "#define DISPLAY_CLK_PIN       GPIO_NUM_12\n"
         "#define DISPLAY_DC_PIN        GPIO_NUM_8\n"
         "#define DISPLAY_RST_PIN       GPIO_NUM_9\n"
-        "#define DISPLAY_CS_PIN        GPIO_NUM_10"
+        "#define DISPLAY_CS_PIN        GPIO_NUM_10\n"
+        "\n"
+        "#define RF433_TX_GPIO         GPIO_NUM_17\n"
+        "#define RF433_RX_GPIO         GPIO_NUM_18"
     )
     text = replace_exact(text, old_pins, new_pins, "bread-compact-wifi-lcd/config.h:pins")
 
@@ -698,12 +701,13 @@ def patch_main_cmakelists(root: Path) -> None:
         '            "features/weather/weather_ui.cc"\n'
         '            "features/cuktech/cuktech_ble.cpp"\n'
         '            "features/cuktech/usbids_helper.c"\n'
-        '            "features/cuktech/cuktech_bridge.cc"'
+        '            "features/cuktech/cuktech_bridge.cc"\n'
+        '            "features/rf/rf433_service.cc"'
     )
     text = replace_exact(text, old_sources, new_sources, "main/CMakeLists.txt:cuktech_sources")
 
     old_inc = 'set(INCLUDE_DIRS "." "display" "display/lvgl_display" "display/lvgl_display/jpg" "audio" "protocols" "features/music" "features/video" "features/mp4" "features/weather" "features/spectrum" "features/QRCode")'
-    new_inc = 'set(INCLUDE_DIRS "." "display" "display/lvgl_display" "display/lvgl_display/jpg" "audio" "protocols" "features/music" "features/video" "features/mp4" "features/weather" "features/spectrum" "features/QRCode" "features/cuktech")'
+    new_inc = 'set(INCLUDE_DIRS "." "display" "display/lvgl_display" "display/lvgl_display/jpg" "audio" "protocols" "features/music" "features/video" "features/mp4" "features/weather" "features/spectrum" "features/QRCode" "features/cuktech" "features/rf")'
     text = replace_exact(text, old_inc, new_inc, "main/CMakeLists.txt:cuktech_include")
 
     old_cmake = (
@@ -1758,7 +1762,8 @@ def patch_application_cc(root: Path) -> None:
     old_inc = '#include "features/QRCode/qrcode_display.h"'
     new_inc = (
         '#include "features/QRCode/qrcode_display.h"\n'
-        '#include "features/cuktech/cuktech_bridge.h"'
+        '#include "features/cuktech/cuktech_bridge.h"\n'
+        '#include "features/rf/rf433_service.h"'
     )
     text = replace_exact(text, old_inc, new_inc, "application.cc:include_cuktech")
 
@@ -1776,6 +1781,10 @@ def patch_application_cc(root: Path) -> None:
         "    CuktechBridge::GetInstance().Start();"
     )
     text = replace_exact(text, old_start_idle, new_start_idle, "application.cc:start_cuktech")
+
+    old_radio = "    InitMusic();\n    InitRadio();"
+    new_radio = "    InitMusic();\n    InitRadio();\n    Rf433Service::GetInstance().RegisterMcpTools();"
+    text = replace_exact(text, old_radio, new_radio, "application.cc:register_rf_mcp")
 
     # 1. Reset 10s silence timer whenever voice activity is detected while listening.
     old_vad = (
@@ -2653,6 +2662,782 @@ def patch_lcd_display_cc(root: Path) -> None:
     print(f"[OK] Patched {path}")
 
 
+def install_rf433_service(root: Path) -> None:
+    dst_dir = root / "main" / "features" / "rf"
+    dst_dir.mkdir(parents=True, exist_ok=True)
+
+    rf_h = """#ifndef RF433_SERVICE_H
+#define RF433_SERVICE_H
+
+#include <esp_http_server.h>
+#include <cstdint>
+#include <vector>
+
+struct RfCode {
+    int protocol = 1;       // 1 = EV1527/PT2262, 2 = HT6P20, 0 = Raw
+    uint32_t code = 0;
+    int bits = 24;
+    int pulse_us = 350;
+    std::vector<uint16_t> raw;
+};
+
+class Rf433Service {
+public:
+    static Rf433Service& GetInstance();
+
+    bool Send(const RfCode& rf, int repeat = 8);
+    bool Learn(int timeout_ms, RfCode& out_rf);
+
+    void RegisterHttpHandlers(httpd_handle_t server);
+    void RegisterMcpTools();
+
+private:
+    Rf433Service();
+    Rf433Service(const Rf433Service&) = delete;
+    Rf433Service& operator=(const Rf433Service&) = delete;
+
+    void* mutex_ = nullptr;
+    volatile bool learning_ = false;
+};
+
+#endif // RF433_SERVICE_H
+"""
+    (dst_dir / "rf433_service.h").write_text(rf_h, encoding="utf-8")
+
+    rf_cc = r"""#include "rf433_service.h"
+#include "mcp_server.h"
+#include "wifi_station.h"
+#include "board.h"
+
+#include <driver/rmt_tx.h>
+#include <driver/rmt_rx.h>
+#include <driver/rmt_encoder.h>
+#include <driver/gpio.h>
+#include <esp_heap_caps.h>
+#include <esp_http_client.h>
+#include <esp_log.h>
+#include <esp_timer.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/queue.h>
+#include <freertos/semphr.h>
+#include <cJSON.h>
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <vector>
+
+#ifndef RF433_TX_GPIO
+#define RF433_TX_GPIO GPIO_NUM_17
+#endif
+
+#ifndef RF433_RX_GPIO
+#define RF433_RX_GPIO GPIO_NUM_18
+#endif
+
+#define TAG "Rf433Service"
+#define RF_ADDON_BASE_URL "http://192.168.1.29:8109"
+
+namespace {
+
+static uint16_t clamp_us(int v) {
+    if (v < 10) return 10;
+    if (v > 32000) return 32000;
+    return static_cast<uint16_t>(v);
+}
+
+static bool IRAM_ATTR rf_rx_done_cb(rmt_channel_handle_t rx_chan,
+                                    const rmt_rx_done_event_data_t* edata,
+                                    void* user_ctx) {
+    (void)rx_chan;
+    QueueHandle_t q = static_cast<QueueHandle_t>(user_ctx);
+    size_t n = edata->num_symbols;
+    BaseType_t woken = pdFALSE;
+    xQueueSendFromISR(q, &n, &woken);
+    return woken == pdTRUE;
+}
+
+static std::string UrlEncode(const std::string& s) {
+    std::string out;
+    out.reserve(s.size() * 3);
+    const char* hex = "0123456789ABCDEF";
+    for (unsigned char c : s) {
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+            (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~') {
+            out.push_back(static_cast<char>(c));
+        } else if (c == ' ') {
+            out.append("%20");
+        } else {
+            out.push_back('%');
+            out.push_back(hex[(c >> 4) & 0x0F]);
+            out.push_back(hex[c & 0x0F]);
+        }
+    }
+    return out;
+}
+
+static bool HttpGetText(const std::string& url, std::string& out_body, int timeout_ms = 3500) {
+    esp_http_client_config_t cfg = {};
+    cfg.url = url.c_str();
+    cfg.timeout_ms = timeout_ms;
+    cfg.method = HTTP_METHOD_GET;
+    esp_http_client_handle_t client = esp_http_client_init(&cfg);
+    if (!client) return false;
+    bool ok = false;
+    if (esp_http_client_open(client, 0) == ESP_OK) {
+        esp_http_client_fetch_headers(client);
+        int code = esp_http_client_get_status_code(client);
+        char buf[512];
+        int r = 0;
+        out_body.clear();
+        while ((r = esp_http_client_read(client, buf, sizeof(buf))) > 0) {
+            out_body.append(buf, r);
+            if (out_body.size() >= 16384) break;
+        }
+        ok = (code >= 200 && code < 300);
+        esp_http_client_close(client);
+    }
+    esp_http_client_cleanup(client);
+    return ok;
+}
+
+static std::string FormatHex(uint32_t code, int bits) {
+    int digits = std::max(2, (bits + 3) / 4);
+    char buf[24];
+    snprintf(buf, sizeof(buf), "0x%0*lX", digits, static_cast<unsigned long>(code));
+    return std::string(buf);
+}
+
+static uint32_t ParseCodeJson(cJSON* root) {
+    cJSON* jc = cJSON_GetObjectItem(root, "code");
+    if (cJSON_IsNumber(jc)) {
+        return static_cast<uint32_t>(jc->valuedouble);
+    }
+    if (cJSON_IsString(jc) && jc->valuestring) {
+        return static_cast<uint32_t>(strtoul(jc->valuestring, nullptr, 0));
+    }
+    cJSON* jh = cJSON_GetObjectItem(root, "hex");
+    if (cJSON_IsString(jh) && jh->valuestring) {
+        return static_cast<uint32_t>(strtoul(jh->valuestring, nullptr, 16));
+    }
+    return 0;
+}
+
+static bool ParseRfJson(cJSON* root, RfCode& rf, int& repeat) {
+    if (!root) return false;
+    cJSON* jp = cJSON_GetObjectItem(root, "protocol");
+    rf.protocol = cJSON_IsNumber(jp) ? jp->valueint : 1;
+    cJSON* jr = cJSON_GetObjectItem(root, "repeat");
+    repeat = cJSON_IsNumber(jr) ? std::clamp(jr->valueint, 1, 20) : 8;
+
+    if (rf.protocol == 0) {
+        cJSON* jraw = cJSON_GetObjectItem(root, "raw");
+        if (!cJSON_IsArray(jraw) || cJSON_GetArraySize(jraw) < 4) return false;
+        rf.raw.clear();
+        cJSON* item = nullptr;
+        cJSON_ArrayForEach(item, jraw) {
+            if (cJSON_IsNumber(item)) {
+                rf.raw.push_back(clamp_us(item->valueint));
+                if (rf.raw.size() >= 256) break;
+            }
+        }
+        return rf.raw.size() >= 4;
+    }
+
+    rf.code = ParseCodeJson(root);
+    cJSON* jb = cJSON_GetObjectItem(root, "bits");
+    rf.bits = cJSON_IsNumber(jb) ? std::clamp(jb->valueint, 4, 32) : 24;
+    cJSON* jpu = cJSON_GetObjectItem(root, "pulse_us");
+    rf.pulse_us = cJSON_IsNumber(jpu) ? std::clamp(jpu->valueint, 80, 3000) : 350;
+    return true;
+}
+
+struct PulsePair {
+    uint16_t hi;
+    uint16_t lo;
+};
+
+static bool DecodeFramePairs(const std::vector<PulsePair>& pairs, RfCode& out) {
+    if (pairs.size() < 12 || pairs.size() > 32) return false;
+
+    uint32_t min_d = 100000;
+    uint32_t max_d = 0;
+    for (size_t i = 0; i < pairs.size(); ++i) {
+        uint16_t h = pairs[i].hi;
+        uint16_t l = pairs[i].lo;
+        if (h < 80 || h > 5000) return false;
+        if (i + 1 < pairs.size() && (l < 80 || l > 5000)) return false;
+        min_d = std::min<uint32_t>(min_d, h);
+        max_d = std::max<uint32_t>(max_d, h);
+        if (i + 1 < pairs.size()) {
+            min_d = std::min<uint32_t>(min_d, l);
+            max_d = std::max<uint32_t>(max_d, l);
+        }
+    }
+    if (min_d < 80 || min_d > 1200) return false;
+
+    // Classify each pulse into short vs long using midpoint threshold
+    uint32_t sum_short = 0, cnt_short = 0;
+    uint32_t sum_long = 0, cnt_long = 0;
+    uint32_t rough_mid = (min_d + max_d) / 2;
+    for (size_t i = 0; i < pairs.size(); ++i) {
+        uint16_t h = pairs[i].hi;
+        if (h < rough_mid) { sum_short += h; cnt_short++; } else { sum_long += h; cnt_long++; }
+        if (i + 1 < pairs.size()) {
+            uint16_t l = pairs[i].lo;
+            if (l < rough_mid) { sum_short += l; cnt_short++; } else { sum_long += l; cnt_long++; }
+        }
+    }
+    if (cnt_short == 0 || cnt_long == 0) return false;
+    float avg_s = static_cast<float>(sum_short) / cnt_short;
+    float avg_l = static_cast<float>(sum_long) / cnt_long;
+    float ratio = avg_l / avg_s;
+    if (ratio < 1.65f || ratio > 4.8f) return false;
+
+    float mid = (avg_s + avg_l) * 0.5f;
+    uint32_t code = 0;
+    for (size_t i = 0; i < pairs.size(); ++i) {
+        bool h_long = pairs[i].hi > mid;
+        bool l_long = (i + 1 < pairs.size()) ? (pairs[i].lo > mid) : !h_long;
+        if (h_long == l_long) return false;
+        code = (code << 1) | (h_long ? 1U : 0U);
+    }
+
+    int bits = static_cast<int>(pairs.size());
+    uint32_t mask = (bits == 32) ? 0xFFFFFFFFU : ((1U << bits) - 1U);
+    if (code == 0 || code == mask) return false;
+
+    out.protocol = (ratio >= 2.4f) ? 1 : 2;
+    out.bits = bits;
+    out.code = code;
+    out.pulse_us = static_cast<int>(std::lround(avg_s));
+    out.raw.clear();
+    return true;
+}
+
+static bool MatchRawPairs(const std::vector<PulsePair>& a, const std::vector<PulsePair>& b) {
+    if (a.size() != b.size() || a.size() < 16) return false;
+    for (size_t i = 0; i < a.size(); ++i) {
+        int dh = std::abs(static_cast<int>(a[i].hi) - static_cast<int>(b[i].hi));
+        if (dh > std::max(60, static_cast<int>(a[i].hi) / 4)) return false;
+        if (i + 1 < a.size()) {
+            int dl = std::abs(static_cast<int>(a[i].lo) - static_cast<int>(b[i].lo));
+            if (dl > std::max(60, static_cast<int>(a[i].lo) / 4)) return false;
+        }
+    }
+    return true;
+}
+
+static esp_err_t ReadBodyJson(httpd_req_t* req, std::string& out_str) {
+    if (req->content_len <= 0 || req->content_len > 8192) {
+        return ESP_FAIL;
+    }
+    out_str.resize(req->content_len);
+    int recvd = 0;
+    while (recvd < req->content_len) {
+        int r = httpd_req_recv(req, &out_str[recvd], req->content_len - recvd);
+        if (r <= 0) {
+            if (r == HTTPD_SOCK_ERR_TIMEOUT) continue;
+            return ESP_FAIL;
+        }
+        recvd += r;
+    }
+    return ESP_OK;
+}
+
+static esp_err_t HandleRfStatus(httpd_req_t* req) {
+    char buf[160];
+    snprintf(buf, sizeof(buf),
+             "{\"ok\":true,\"tx_gpio\":%d,\"rx_gpio\":%d,\"learning\":false}",
+             static_cast<int>(RF433_TX_GPIO), static_cast<int>(RF433_RX_GPIO));
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_sendstr(req, buf);
+    return ESP_OK;
+}
+
+static esp_err_t HandleRfSend(httpd_req_t* req) {
+    std::string body;
+    if (ReadBodyJson(req, body) != ESP_OK) {
+        httpd_resp_set_status(req, "400 Bad Request");
+        httpd_resp_set_type(req, "application/json");
+        httpd_resp_sendstr(req, "{\"ok\":false,\"error\":\"invalid_body\"}");
+        return ESP_OK;
+    }
+    cJSON* root = cJSON_Parse(body.c_str());
+    RfCode rf;
+    int repeat = 8;
+    bool parsed = ParseRfJson(root, rf, repeat);
+    if (root) cJSON_Delete(root);
+
+    if (!parsed) {
+        httpd_resp_set_status(req, "400 Bad Request");
+        httpd_resp_set_type(req, "application/json");
+        httpd_resp_sendstr(req, "{\"ok\":false,\"error\":\"invalid_rf_payload\"}");
+        return ESP_OK;
+    }
+
+    bool ok = Rf433Service::GetInstance().Send(rf, repeat);
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_sendstr(req, ok ? "{\"ok\":true}" : "{\"ok\":false,\"error\":\"tx_failed\"}");
+    return ESP_OK;
+}
+
+static esp_err_t HandleRfLearn(httpd_req_t* req) {
+    int timeout_ms = 12000;
+    if (req->content_len > 0 && req->content_len <= 1024) {
+        std::string body;
+        if (ReadBodyJson(req, body) == ESP_OK) {
+            cJSON* root = cJSON_Parse(body.c_str());
+            if (root) {
+                cJSON* jt = cJSON_GetObjectItem(root, "timeout_ms");
+                if (cJSON_IsNumber(jt)) {
+                    timeout_ms = std::clamp(jt->valueint, 2000, 15000);
+                }
+                cJSON_Delete(root);
+            }
+        }
+    }
+
+    RfCode learned;
+    bool ok = Rf433Service::GetInstance().Learn(timeout_ms, learned);
+    httpd_resp_set_type(req, "application/json");
+    if (!ok) {
+        httpd_resp_sendstr(req, "{\"ok\":false,\"error\":\"timeout_no_rf_signal\"}");
+        return ESP_OK;
+    }
+
+    cJSON* resp = cJSON_CreateObject();
+    cJSON_AddBoolToObject(resp, "ok", true);
+    cJSON_AddNumberToObject(resp, "protocol", learned.protocol);
+    if (learned.protocol == 0) {
+        cJSON* arr = cJSON_CreateArray();
+        for (uint16_t v : learned.raw) {
+            cJSON_AddItemToArray(arr, cJSON_CreateNumber(v));
+        }
+        cJSON_AddItemToObject(resp, "raw", arr);
+        cJSON_AddStringToObject(resp, "hex", "RAW");
+        cJSON_AddNumberToObject(resp, "bits", 0);
+        cJSON_AddNumberToObject(resp, "pulse_us", 0);
+    } else {
+        cJSON_AddNumberToObject(resp, "bits", learned.bits);
+        cJSON_AddNumberToObject(resp, "code", static_cast<double>(learned.code));
+        cJSON_AddStringToObject(resp, "hex", FormatHex(learned.code, learned.bits).c_str());
+        cJSON_AddNumberToObject(resp, "pulse_us", learned.pulse_us);
+    }
+    char* out = cJSON_PrintUnformatted(resp);
+    cJSON_Delete(resp);
+    if (out) {
+        httpd_resp_sendstr(req, out);
+        cJSON_free(out);
+    } else {
+        httpd_resp_sendstr(req, "{\"ok\":false,\"error\":\"oom\"}");
+    }
+    return ESP_OK;
+}
+
+} // namespace
+
+Rf433Service& Rf433Service::GetInstance() {
+    static Rf433Service instance;
+    return instance;
+}
+
+Rf433Service::Rf433Service() {
+    mutex_ = xSemaphoreCreateMutex();
+    gpio_config_t tx_io = {};
+    tx_io.pin_bit_mask = (1ULL << RF433_TX_GPIO);
+    tx_io.mode = GPIO_MODE_OUTPUT;
+    tx_io.pull_up_en = GPIO_PULLUP_DISABLE;
+    tx_io.pull_down_en = GPIO_PULLDOWN_ENABLE;
+    gpio_config(&tx_io);
+    gpio_set_level(RF433_TX_GPIO, 0);
+
+    gpio_config_t rx_io = {};
+    rx_io.pin_bit_mask = (1ULL << RF433_RX_GPIO);
+    rx_io.mode = GPIO_MODE_INPUT;
+    rx_io.pull_up_en = GPIO_PULLUP_DISABLE;
+    rx_io.pull_down_en = GPIO_PULLDOWN_ENABLE;
+    gpio_config(&rx_io);
+}
+
+bool Rf433Service::Send(const RfCode& rf, int repeat) {
+    SemaphoreHandle_t mtx = static_cast<SemaphoreHandle_t>(mutex_);
+    if (mtx && xSemaphoreTake(mtx, pdMS_TO_TICKS(5000)) != pdTRUE) {
+        return false;
+    }
+
+    std::vector<rmt_symbol_word_t> frame;
+    if (rf.protocol == 0) {
+        if (rf.raw.size() < 4) {
+            if (mtx) xSemaphoreGive(mtx);
+            return false;
+        }
+        for (size_t i = 0; i + 1 < rf.raw.size(); i += 2) {
+            rmt_symbol_word_t sym = {};
+            sym.level0 = 1;
+            sym.duration0 = clamp_us(rf.raw[i]);
+            sym.level1 = 0;
+            sym.duration1 = clamp_us(rf.raw[i + 1]);
+            frame.push_back(sym);
+        }
+        if (rf.raw.size() % 2 == 1) {
+            rmt_symbol_word_t sym = {};
+            sym.level0 = 1;
+            sym.duration0 = clamp_us(rf.raw.back());
+            sym.level1 = 0;
+            sym.duration1 = 5000;
+            frame.push_back(sym);
+        }
+    } else {
+        int T = std::clamp(rf.pulse_us, 80, 3000);
+        int bits = std::clamp(rf.bits, 4, 32);
+        int long_mul = (rf.protocol == 2) ? 2 : 3;
+        int sync_mul = (rf.protocol == 2) ? 10 : 31;
+        for (int i = bits - 1; i >= 0; --i) {
+            bool bit = ((rf.code >> i) & 1U) != 0;
+            rmt_symbol_word_t sym = {};
+            sym.level0 = 1;
+            sym.duration0 = clamp_us(bit ? (long_mul * T) : T);
+            sym.level1 = 0;
+            sym.duration1 = clamp_us(bit ? T : (long_mul * T));
+            frame.push_back(sym);
+        }
+        rmt_symbol_word_t sync = {};
+        sync.level0 = 1;
+        sync.duration0 = clamp_us(T);
+        sync.level1 = 0;
+        sync.duration1 = clamp_us(sync_mul * T);
+        frame.push_back(sync);
+    }
+
+    std::vector<rmt_symbol_word_t> tx_syms;
+    int reps = std::clamp(repeat, 1, 20);
+    tx_syms.reserve(frame.size() * reps);
+    for (int r = 0; r < reps; ++r) {
+        tx_syms.insert(tx_syms.end(), frame.begin(), frame.end());
+    }
+
+    rmt_tx_channel_config_t tx_cfg = {};
+    tx_cfg.gpio_num = RF433_TX_GPIO;
+    tx_cfg.clk_src = RMT_CLK_SRC_DEFAULT;
+    tx_cfg.resolution_hz = 1000000;
+    tx_cfg.mem_block_symbols = 48;
+    tx_cfg.trans_queue_depth = 4;
+
+    rmt_channel_handle_t tx_chan = nullptr;
+    rmt_encoder_handle_t copy_enc = nullptr;
+    bool ok = false;
+
+    if (rmt_new_tx_channel(&tx_cfg, &tx_chan) == ESP_OK) {
+        rmt_copy_encoder_config_t enc_cfg = {};
+        if (rmt_new_copy_encoder(&enc_cfg, &copy_enc) == ESP_OK) {
+            if (rmt_enable(tx_chan) == ESP_OK) {
+                rmt_transmit_config_t trans_cfg = {};
+                trans_cfg.loop_count = 0;
+                trans_cfg.flags.eot_level = 0;
+                if (rmt_transmit(tx_chan, copy_enc, tx_syms.data(),
+                                 tx_syms.size() * sizeof(rmt_symbol_word_t), &trans_cfg) == ESP_OK) {
+                    if (rmt_tx_wait_all_done(tx_chan, 5000) == ESP_OK) {
+                        ok = true;
+                    }
+                }
+                rmt_disable(tx_chan);
+            }
+            rmt_del_encoder(copy_enc);
+        }
+        rmt_del_channel(tx_chan);
+    }
+
+    gpio_set_direction(RF433_TX_GPIO, GPIO_MODE_OUTPUT);
+    gpio_set_level(RF433_TX_GPIO, 0);
+    ESP_LOGI(TAG, "RF TX proto=%d bits=%d code=0x%lX rep=%d ok=%d",
+             rf.protocol, rf.bits, static_cast<unsigned long>(rf.code), reps, ok ? 1 : 0);
+
+    if (mtx) xSemaphoreGive(mtx);
+    return ok;
+}
+
+bool Rf433Service::Learn(int timeout_ms, RfCode& out_rf) {
+    SemaphoreHandle_t mtx = static_cast<SemaphoreHandle_t>(mutex_);
+    if (mtx && xSemaphoreTake(mtx, pdMS_TO_TICKS(2000)) != pdTRUE) {
+        return false;
+    }
+
+    learning_ = true;
+    const size_t kMaxSyms = 256;
+    auto* rx_buf = static_cast<rmt_symbol_word_t*>(
+        heap_caps_malloc(kMaxSyms * sizeof(rmt_symbol_word_t), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+    QueueHandle_t rx_q = xQueueCreate(4, sizeof(size_t));
+
+    rmt_channel_handle_t rx_chan = nullptr;
+    bool found = false;
+
+    if (rx_buf && rx_q) {
+        rmt_rx_channel_config_t rx_cfg = {};
+        rx_cfg.gpio_num = RF433_RX_GPIO;
+        rx_cfg.clk_src = RMT_CLK_SRC_DEFAULT;
+        rx_cfg.resolution_hz = 1000000;
+        rx_cfg.mem_block_symbols = 96;
+
+        if (rmt_new_rx_channel(&rx_cfg, &rx_chan) == ESP_OK) {
+            rmt_rx_event_callbacks_t cbs = {};
+            cbs.on_recv_done = rf_rx_done_cb;
+            if (rmt_rx_register_event_callbacks(rx_chan, &cbs, rx_q) == ESP_OK &&
+                rmt_enable(rx_chan) == ESP_OK) {
+                rmt_receive_config_t rec_cfg = {};
+                rec_cfg.signal_range_min_ns = 2500;
+                rec_cfg.signal_range_max_ns = 20000000;
+
+                int64_t deadline = esp_timer_get_time() + static_cast<int64_t>(timeout_ms) * 1000LL;
+                RfCode last_decoded;
+                bool has_last_decoded = false;
+                std::vector<PulsePair> last_raw;
+
+                while (esp_timer_get_time() < deadline && !found) {
+                    xQueueReset(rx_q);
+                    if (rmt_receive(rx_chan, rx_buf, kMaxSyms * sizeof(rmt_symbol_word_t), &rec_cfg) != ESP_OK) {
+                        vTaskDelay(pdMS_TO_TICKS(50));
+                        continue;
+                    }
+                    int64_t rem_ms = (deadline - esp_timer_get_time()) / 1000LL;
+                    if (rem_ms <= 0) break;
+                    int wait_ms = static_cast<int>(std::min<int64_t>(rem_ms, 400));
+                    size_t num_syms = 0;
+                    if (xQueueReceive(rx_q, &num_syms, pdMS_TO_TICKS(wait_ms)) != pdTRUE || num_syms < 10) {
+                        continue;
+                    }
+
+                    // Normalize RMT symbols into (hi, lo) pulse pairs
+                    std::vector<PulsePair> current;
+                    current.reserve(48);
+
+                    auto flush_frame = [&]() {
+                        if (current.size() < 12) {
+                            current.clear();
+                            return;
+                        }
+                        RfCode dec;
+                        if (DecodeFramePairs(current, dec)) {
+                            if (has_last_decoded &&
+                                dec.protocol == last_decoded.protocol &&
+                                dec.bits == last_decoded.bits &&
+                                dec.code == last_decoded.code) {
+                                out_rf = dec;
+                                found = true;
+                            } else {
+                                last_decoded = dec;
+                                has_last_decoded = true;
+                            }
+                        } else if (current.size() >= 16 && current.size() <= 80) {
+                            bool clean = true;
+                            for (size_t k = 0; k < current.size(); ++k) {
+                                if (current[k].hi < 80 || (k + 1 < current.size() && current[k].lo < 80)) {
+                                    clean = false;
+                                    break;
+                                }
+                            }
+                            if (clean) {
+                                if (MatchRawPairs(current, last_raw)) {
+                                    out_rf.protocol = 0;
+                                    out_rf.bits = 0;
+                                    out_rf.code = 0;
+                                    out_rf.pulse_us = 0;
+                                    out_rf.raw.clear();
+                                    for (const auto& p : current) {
+                                        out_rf.raw.push_back(clamp_us(p.hi));
+                                        out_rf.raw.push_back(clamp_us(p.lo));
+                                    }
+                                    found = true;
+                                } else {
+                                    last_raw = current;
+                                }
+                            }
+                        }
+                        current.clear();
+                    };
+
+                    for (size_t i = 0; i < num_syms && !found; ++i) {
+                        const rmt_symbol_word_t& s = rx_buf[i];
+                        uint16_t hi = 0;
+                        uint16_t lo = 0;
+                        if (s.level0 == 1) {
+                            hi = s.duration0;
+                            lo = s.duration1;
+                        } else {
+                            hi = s.duration1;
+                            lo = s.duration0;
+                        }
+                        if (hi == 0) {
+                            flush_frame();
+                            continue;
+                        }
+                        current.push_back({hi, lo});
+                        if (lo == 0 || lo >= 3500) {
+                            flush_frame();
+                        }
+                    }
+                    if (!found) {
+                        flush_frame();
+                    }
+                }
+                rmt_disable(rx_chan);
+            }
+            rmt_del_channel(rx_chan);
+        }
+    }
+
+    if (rx_q) vQueueDelete(rx_q);
+    if (rx_buf) heap_caps_free(rx_buf);
+    learning_ = false;
+    if (mtx) xSemaphoreGive(mtx);
+
+    ESP_LOGI(TAG, "RF Learn finished: found=%d proto=%d code=0x%lX",
+             found ? 1 : 0, out_rf.protocol, static_cast<unsigned long>(out_rf.code));
+    return found;
+}
+
+void Rf433Service::RegisterHttpHandlers(httpd_handle_t server) {
+    if (!server) return;
+    httpd_uri_t rf_status = {
+        .uri = "/api/rf/status",
+        .method = HTTP_GET,
+        .handler = HandleRfStatus,
+        .user_ctx = nullptr,
+    };
+    httpd_uri_t rf_send = {
+        .uri = "/api/rf/send",
+        .method = HTTP_POST,
+        .handler = HandleRfSend,
+        .user_ctx = nullptr,
+    };
+    httpd_uri_t rf_learn = {
+        .uri = "/api/rf/learn",
+        .method = HTTP_POST,
+        .handler = HandleRfLearn,
+        .user_ctx = nullptr,
+    };
+    httpd_register_uri_handler(server, &rf_status);
+    httpd_register_uri_handler(server, &rf_send);
+    httpd_register_uri_handler(server, &rf_learn);
+    ESP_LOGI(TAG, "Registered HTTP RF handlers on OTA server");
+}
+
+void Rf433Service::RegisterMcpTools() {
+    auto& mcp = McpServer::GetInstance();
+
+    mcp.AddTool("self.rf.list_buttons",
+        "List all saved 433MHz RF remote buttons (fan, light, gate, curtain) configured in Home Assistant.",
+        PropertyList(),
+        [](const PropertyList& /*props*/) -> ReturnValue {
+            if (!WifiStation::GetInstance().IsConnected()) {
+                return std::string("{\"ok\":false,\"error\":\"wifi_disconnected\"}");
+            }
+            std::string body;
+            if (!HttpGetText(std::string(RF_ADDON_BASE_URL) + "/api/rf/buttons", body)) {
+                return std::string("{\"ok\":false,\"error\":\"haos_addon_unreachable\"}");
+            }
+            cJSON* root = cJSON_Parse(body.c_str());
+            if (!root) return std::string("{\"ok\":false,\"error\":\"invalid_json\"}");
+            cJSON* out = cJSON_CreateObject();
+            cJSON* arr = cJSON_CreateArray();
+            cJSON* btns = cJSON_GetObjectItem(root, "buttons");
+            if (cJSON_IsArray(btns)) {
+                cJSON* b = nullptr;
+                cJSON_ArrayForEach(b, btns) {
+                    cJSON* item = cJSON_CreateObject();
+                    cJSON* jid = cJSON_GetObjectItem(b, "id");
+                    cJSON* jname = cJSON_GetObjectItem(b, "name");
+                    cJSON* jaliases = cJSON_GetObjectItem(b, "aliases");
+                    if (cJSON_IsString(jid)) cJSON_AddStringToObject(item, "id", jid->valuestring);
+                    if (cJSON_IsString(jname)) cJSON_AddStringToObject(item, "name", jname->valuestring);
+                    if (cJSON_IsArray(jaliases)) cJSON_AddItemToObject(item, "aliases", cJSON_Duplicate(jaliases, true));
+                    cJSON_AddItemToArray(arr, item);
+                }
+            }
+            cJSON_AddBoolToObject(out, "ok", true);
+            cJSON_AddItemToObject(out, "buttons", arr);
+            cJSON_Delete(root);
+            return out;
+        });
+
+    mcp.AddTool("self.rf.send_button",
+        "Transmit a saved 433MHz RF remote button by Vietnamese name or alias (e.g. 'bat quat', 'mo cong').",
+        PropertyList({
+            Property("name", kPropertyTypeString)
+        }),
+        [](const PropertyList& props) -> ReturnValue {
+            if (!WifiStation::GetInstance().IsConnected()) {
+                return std::string("{\"ok\":false,\"error\":\"wifi_disconnected\"}");
+            }
+            std::string name = props["name"].value<std::string>();
+            std::string body;
+            std::string url = std::string(RF_ADDON_BASE_URL) + "/api/rf/lookup?name=" + UrlEncode(name);
+            if (!HttpGetText(url, body)) {
+                return std::string("{\"ok\":false,\"error\":\"rf_button_not_found\"}");
+            }
+            cJSON* root = cJSON_Parse(body.c_str());
+            if (!root) return std::string("{\"ok\":false,\"error\":\"invalid_json\"}");
+            cJSON* btn = cJSON_GetObjectItem(root, "button");
+            RfCode rf;
+            int repeat = 8;
+            bool parsed = ParseRfJson(btn, rf, repeat);
+            std::string bname = name;
+            cJSON* jn = btn ? cJSON_GetObjectItem(btn, "name") : nullptr;
+            if (cJSON_IsString(jn) && jn->valuestring) bname = jn->valuestring;
+            cJSON_Delete(root);
+
+            if (!parsed) {
+                return std::string("{\"ok\":false,\"error\":\"invalid_rf_button_data\"}");
+            }
+            bool sent = Rf433Service::GetInstance().Send(rf, repeat);
+            cJSON* out = cJSON_CreateObject();
+            cJSON_AddBoolToObject(out, "ok", sent);
+            cJSON_AddStringToObject(out, "button", bname.c_str());
+            return out;
+        });
+}
+"""
+    (dst_dir / "rf433_service.cc").write_text(rf_cc, encoding="utf-8")
+    print(f"[OK] Installed RF433Service into {dst_dir}")
+
+
+def patch_ota_server_cc(root: Path) -> None:
+    path = root / "main" / "ota_server.cc"
+    text = path.read_text(encoding="utf-8")
+
+    old_inc = '#include "display.h"'
+    new_inc = (
+        '#include "display.h"\n'
+        '#include "features/rf/rf433_service.h"'
+    )
+    text = replace_exact(text, old_inc, new_inc, "ota_server.cc:include_rf433")
+
+    old_cfg = (
+        "  httpd_config_t config = HTTPD_DEFAULT_CONFIG();\n"
+        "  config.server_port = port;"
+    )
+    new_cfg = (
+        "  httpd_config_t config = HTTPD_DEFAULT_CONFIG();\n"
+        "  config.server_port = port;\n"
+        "  config.max_uri_handlers = 10;\n"
+        "  config.recv_wait_timeout = 15;\n"
+        "  config.send_wait_timeout = 15;"
+    )
+    text = replace_exact(text, old_cfg, new_cfg, "ota_server.cc:httpd_config")
+
+    old_started = '  ESP_LOGI(kTag, "OTA Webserver started");'
+    new_started = (
+        '  Rf433Service::GetInstance().RegisterHttpHandlers(server_handle_);\n'
+        '  ESP_LOGI(kTag, "OTA Webserver started");'
+    )
+    text = replace_exact(text, old_started, new_started, "ota_server.cc:register_rf_handlers")
+
+    path.write_text(text, encoding="utf-8")
+    print(f"[OK] Patched {path}")
+
+
 def main() -> int:
     if len(sys.argv) < 2 or len(sys.argv) > 3:
         print("Usage: python3 apply_patches.py <path-to-xiaozhi-src> [<path-to-cuktech-repo>]", file=sys.stderr)
@@ -2669,6 +3454,7 @@ def main() -> int:
         return 1
 
     install_cuktech_ble(root, cuktech_root)
+    install_rf433_service(root)
     patch_board_config_h(root)
     patch_compact_wifi_board_lcd(root)
     patch_lcd_display_cc(root)
@@ -2677,6 +3463,7 @@ def main() -> int:
     patch_weather_model_h(root)
     patch_weather_service_cc(root)
     patch_weather_ui(root)
+    patch_ota_server_cc(root)
     patch_application_cc(root)
     print("All patches applied cleanly.")
     return 0
