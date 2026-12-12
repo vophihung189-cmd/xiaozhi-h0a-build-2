@@ -3188,30 +3188,48 @@ bool Rf433Service::Learn(int timeout_ms, RfCode& out_rf) {
                 rmt_enable(rx_chan) == ESP_OK) {
                 rmt_receive_config_t rec_cfg = {};
                 rec_cfg.signal_range_min_ns = 2500;
-                rec_cfg.signal_range_max_ns = 20000000;
+                rec_cfg.signal_range_max_ns = 6000000;
 
                 int64_t deadline = esp_timer_get_time() + static_cast<int64_t>(timeout_ms) * 1000LL;
-                RfCode last_decoded;
-                bool has_last_decoded = false;
-                std::vector<PulsePair> last_raw;
+                struct SeenCode {
+                    int protocol;
+                    int bits;
+                    uint32_t code;
+                    int count;
+                };
+                std::vector<SeenCode> seen_codes;
+                seen_codes.reserve(16);
+                std::vector<std::vector<PulsePair>> seen_raws;
+                seen_raws.reserve(8);
+                bool rx_armed = false;
 
                 while (esp_timer_get_time() < deadline && !found) {
-                    xQueueReset(rx_q);
-                    if (rmt_receive(rx_chan, rx_buf, kMaxSyms * sizeof(rmt_symbol_word_t), &rec_cfg) != ESP_OK) {
-                        vTaskDelay(pdMS_TO_TICKS(50));
-                        continue;
+                    if (!rx_armed) {
+                        xQueueReset(rx_q);
+                        if (rmt_receive(rx_chan, rx_buf, kMaxSyms * sizeof(rmt_symbol_word_t), &rec_cfg) == ESP_OK) {
+                            rx_armed = true;
+                        } else {
+                            vTaskDelay(pdMS_TO_TICKS(30));
+                            continue;
+                        }
                     }
                     int64_t rem_ms = (deadline - esp_timer_get_time()) / 1000LL;
                     if (rem_ms <= 0) break;
-                    int wait_ms = static_cast<int>(std::min<int64_t>(rem_ms, 400));
+                    int wait_ms = static_cast<int>(std::min<int64_t>(rem_ms, 250));
                     size_t num_syms = 0;
-                    if (xQueueReceive(rx_q, &num_syms, pdMS_TO_TICKS(wait_ms)) != pdTRUE || num_syms < 10) {
+                    if (xQueueReceive(rx_q, &num_syms, pdMS_TO_TICKS(wait_ms)) != pdTRUE) {
+                        continue;
+                    }
+                    rx_armed = false;
+                    if (num_syms < 10) {
                         continue;
                     }
 
-                    // Normalize RMT symbols into (hi, lo) pulse pairs
+                    // Flatten RMT symbol edges chronologically and pair each HIGH with its following LOW
                     std::vector<PulsePair> current;
                     current.reserve(48);
+                    bool have_hi = false;
+                    uint16_t pending_hi = 0;
 
                     auto flush_frame = [&]() {
                         if (current.size() < 12) {
@@ -3219,16 +3237,30 @@ bool Rf433Service::Learn(int timeout_ms, RfCode& out_rf) {
                             return;
                         }
                         RfCode dec;
-                        if (DecodeFramePairs(current, dec)) {
-                            if (has_last_decoded &&
-                                dec.protocol == last_decoded.protocol &&
-                                dec.bits == last_decoded.bits &&
-                                dec.code == last_decoded.code) {
-                                out_rf = dec;
-                                found = true;
-                            } else {
-                                last_decoded = dec;
-                                has_last_decoded = true;
+                        bool ok_dec = DecodeFramePairs(current, dec);
+                        if (!ok_dec && current.size() >= 13 &&
+                            (current.back().lo <= 50 || current.back().lo >= 3500)) {
+                            std::vector<PulsePair> trimmed(current.begin(), current.end() - 1);
+                            ok_dec = DecodeFramePairs(trimmed, dec);
+                        }
+                        if (ok_dec) {
+                            bool matched = false;
+                            for (auto& sc : seen_codes) {
+                                if (sc.protocol == dec.protocol && sc.bits == dec.bits && sc.code == dec.code) {
+                                    sc.count++;
+                                    matched = true;
+                                    if (sc.count >= 2) {
+                                        out_rf = dec;
+                                        found = true;
+                                    }
+                                    break;
+                                }
+                            }
+                            if (!matched) {
+                                ESP_LOGI(TAG, "RF candidate: proto=%d bits=%d code=0x%lX T=%d",
+                                         dec.protocol, dec.bits, static_cast<unsigned long>(dec.code), dec.pulse_us);
+                                if (seen_codes.size() >= 16) seen_codes.erase(seen_codes.begin());
+                                seen_codes.push_back({dec.protocol, dec.bits, dec.code, 1});
                             }
                         } else if (current.size() >= 16 && current.size() <= 80) {
                             bool clean = true;
@@ -3239,46 +3271,77 @@ bool Rf433Service::Learn(int timeout_ms, RfCode& out_rf) {
                                 }
                             }
                             if (clean) {
-                                if (MatchRawPairs(current, last_raw)) {
-                                    out_rf.protocol = 0;
-                                    out_rf.bits = 0;
-                                    out_rf.code = 0;
-                                    out_rf.pulse_us = 0;
-                                    out_rf.raw.clear();
-                                    for (const auto& p : current) {
-                                        out_rf.raw.push_back(clamp_us(p.hi));
-                                        out_rf.raw.push_back(clamp_us(p.lo));
+                                bool raw_matched = false;
+                                for (const auto& prev : seen_raws) {
+                                    if (MatchRawPairs(current, prev)) {
+                                        out_rf.protocol = 0;
+                                        out_rf.bits = 0;
+                                        out_rf.code = 0;
+                                        out_rf.pulse_us = 0;
+                                        out_rf.raw.clear();
+                                        for (size_t k = 0; k < current.size(); ++k) {
+                                            out_rf.raw.push_back(clamp_us(current[k].hi));
+                                            uint16_t lo_val = current[k].lo;
+                                            if (k + 1 == current.size() && lo_val <= 50) {
+                                                lo_val = 9500;
+                                            }
+                                            out_rf.raw.push_back(clamp_us(lo_val));
+                                        }
+                                        raw_matched = true;
+                                        found = true;
+                                        break;
                                     }
-                                    found = true;
-                                } else {
-                                    last_raw = current;
+                                }
+                                if (!raw_matched) {
+                                    if (seen_raws.size() >= 8) seen_raws.erase(seen_raws.begin());
+                                    seen_raws.push_back(current);
                                 }
                             }
                         }
                         current.clear();
                     };
 
+                    auto push_edge = [&](uint16_t level, uint16_t dur) {
+                        if (found) return;
+                        if (dur == 0) {
+                            if (have_hi) {
+                                current.push_back({pending_hi, 0});
+                                have_hi = false;
+                            }
+                            flush_frame();
+                            return;
+                        }
+                        if (level == 1) {
+                            if (have_hi) {
+                                // Merge consecutive high edge
+                                pending_hi = static_cast<uint16_t>(std::min<uint32_t>(32000, pending_hi + dur));
+                            } else {
+                                pending_hi = dur;
+                                have_hi = true;
+                            }
+                        } else {
+                            if (have_hi) {
+                                current.push_back({pending_hi, dur});
+                                have_hi = false;
+                                if (dur >= 3500) {
+                                    flush_frame();
+                                }
+                            } else if (dur >= 3500) {
+                                flush_frame();
+                            }
+                        }
+                    };
+
                     for (size_t i = 0; i < num_syms && !found; ++i) {
                         const rmt_symbol_word_t& s = rx_buf[i];
-                        uint16_t hi = 0;
-                        uint16_t lo = 0;
-                        if (s.level0 == 1) {
-                            hi = s.duration0;
-                            lo = s.duration1;
-                        } else {
-                            hi = s.duration1;
-                            lo = s.duration0;
-                        }
-                        if (hi == 0) {
-                            flush_frame();
-                            continue;
-                        }
-                        current.push_back({hi, lo});
-                        if (lo == 0 || lo >= 3500) {
-                            flush_frame();
-                        }
+                        push_edge(s.level0, s.duration0);
+                        push_edge(s.level1, s.duration1);
                     }
                     if (!found) {
+                        if (have_hi) {
+                            current.push_back({pending_hi, 0});
+                            have_hi = false;
+                        }
                         flush_frame();
                     }
                 }
