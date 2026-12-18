@@ -3706,6 +3706,43 @@ def patch_ota_server_cc(root: Path) -> None:
     print(f"[OK] Patched {path}")
 
 
+def patch_audio_mic(root: Path) -> None:
+    codec_path = root / "main" / "audio" / "codecs" / "no_audio_codec.cc"
+    codec_text = codec_path.read_text(encoding="utf-8")
+    old_read = (
+        "    for (int i = 0; i < samples; i++) {\n"
+        "        int32_t value = bit32_buffer[i] >> 12;\n"
+        "        dest[i] = (value > INT16_MAX) ? INT16_MAX : (value < -INT16_MAX) ? -INT16_MAX : (int16_t)value;\n"
+        "    }"
+    )
+    new_read = (
+        "    for (int i = 0; i < samples; i++) {\n"
+        "        int32_t value = bit32_buffer[i] >> 11; // +6 dB mic gain for INMP441\n"
+        "        dest[i] = (value > INT16_MAX) ? INT16_MAX : (value < -INT16_MAX) ? -INT16_MAX : (int16_t)value;\n"
+        "    }"
+    )
+    codec_text = replace_exact(codec_text, old_read, new_read, "no_audio_codec.cc:mic_gain")
+    codec_path.write_text(codec_text, encoding="utf-8")
+    print(f"[OK] Patched {codec_path}")
+
+    afe_path = root / "main" / "audio" / "processors" / "afe_audio_processor.cc"
+    afe_text = afe_path.read_text(encoding="utf-8")
+    old_agc = (
+        "    afe_config->agc_init = false;\n"
+        "    afe_config->memory_alloc_mode = AFE_MEMORY_ALLOC_MORE_PSRAM;"
+    )
+    new_agc = (
+        "    afe_config->agc_init = true;\n"
+        "    afe_config->agc_mode = AFE_AGC_MODE_WEBRTC;\n"
+        "    afe_config->agc_compression_gain_db = 9;\n"
+        "    afe_config->agc_target_level_dbfs = 3;\n"
+        "    afe_config->memory_alloc_mode = AFE_MEMORY_ALLOC_MORE_PSRAM;"
+    )
+    afe_text = replace_exact(afe_text, old_agc, new_agc, "afe_audio_processor.cc:agc")
+    afe_path.write_text(afe_text, encoding="utf-8")
+    print(f"[OK] Patched {afe_path}")
+
+
 def main() -> int:
     if len(sys.argv) < 2 or len(sys.argv) > 3:
         print("Usage: python3 apply_patches.py <path-to-xiaozhi-src> [<path-to-cuktech-repo>]", file=sys.stderr)
@@ -3733,6 +3770,7 @@ def main() -> int:
     patch_weather_ui(root)
     patch_ota_server_cc(root)
     patch_application_cc(root)
+    patch_audio_mic(root)
     print("All patches applied cleanly.")
     return 0
 
